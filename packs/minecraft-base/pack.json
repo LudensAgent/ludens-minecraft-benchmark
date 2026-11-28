@@ -1,0 +1,15 @@
+{
+  "schemaVersion": "1.0.0",
+  "packId": "minecraft-base",
+  "version": "1.0.0",
+  "kind": "base",
+  "game": "minecraft",
+  "description": "Minecraft decision frames and continuous replay from Ludens traces.",
+  "tracks": {
+    "frozenCasesDir": "track-a-frozen",
+    "replaySlicesDir": "track-a-replay",
+    "sandboxScenariosDir": "track-b-scenarios",
+    "enduranceConfigsDir": "track-c-endurance"
+  },
+  "contentSha256": "eb7f212b827e2e37fda5a376a1c9dc1ffc5868a4e8c21a6b3bebc9a03f75742c"
+}
