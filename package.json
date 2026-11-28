@@ -1,0 +1,23 @@
+{
+  "name": "ludens-minecraft-benchmark",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standardized Minecraft LLM benchmark suite for Ludens (offline frozen-frame decisions, continuous cache replay, controlled sandbox scenarios, and long-horizon endurance).",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "bin": {
+    "ludens-minecraft-benchmark": "./src/cli.ts"
+  },
+  "scripts": {
+    "cli": "node src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "test:coverage": "node --test --experimental-test-coverage \"test/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.9.3"
+  }
+}
