@@ -182,10 +182,20 @@ export function createDefaultCheckerRegistry(options?: {
         case "skill__execute":
           if (!actionName(args)) return fail(`${name} requires a skill or action name`);
           break;
-        case "skill__queue_next":
-          if (args.steps === undefined && !actionName(args)) return fail(`${name} requires an action name or steps`);
-          if (args.steps === undefined) break;
-          // A queued sequence follows the same step contract.
+        case "skill__queue_next": {
+          const operation = args.operation;
+          if (operation === "clear" || operation === "read") break;
+          if (operation !== undefined && operation !== "set") {
+            return fail(`${name} has invalid operation: ${String(operation)}`);
+          }
+          if (args.steps === undefined) {
+            if (!actionName(args)) return fail(`${name} requires an action name or steps`);
+            break;
+          }
+          const error = sequenceError(args.steps);
+          if (error) return fail(`${name}: ${error}`);
+          break;
+        }
         case "skill__sequence": {
           const error = sequenceError(args.steps);
           if (error) return fail(`${name}: ${error}`);

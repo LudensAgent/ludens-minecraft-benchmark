@@ -18,9 +18,14 @@ test("adapter validation accepts supported literal and deferred inputs", () => {
     ["skill__execute", { skill: "world.inspect_box", inputs: { min, max } }],
     ["move.travel_to", { target: min, arrival: { kind: "near", radius: 2, metric: "horizontal" } }],
     ["move.step", { direction: { x: 1, z: 0 }, distance: 16 }],
+    ["move.step", { direction: "north", distance: 1, allowStepUp: true }],
     ["furnace.operate", { operation: "put_fuel", item: "coal", count: 2 }],
     ["item.transfer", { direction: "deposit", container: { position: min }, item: "coal", count: 2 }],
     ["context__workspace", { operation: "close", anchors: Array(12).fill(min) }],
+    ["context__workspace", { operation: "update", addUncertainties: ["chest contents unknown"], addEvidenceRefs: ["ev1"] }],
+    ["context__workspace", { operation: "select", workspaceId: "ws_1" }],
+    ["context__workspace", { operation: "suspend", workspaceId: "ws_1" }],
+    ["context__workspace", { operation: "list", limit: 5 }],
     ["skill__sequence", { steps }],
   ] as const;
   for (const [tool, args] of calls) assert.deepEqual(validateMinecraftAdapterCall(tool, args), { ok: true }, tool);
@@ -34,6 +39,8 @@ test("adapter validation rejects hallucinated fields, invalid limits, and bad ne
     ["skill__execute", { skill: "world.inspect_box", inputs: { min, max, maxActions: 2 } }, /maxActions/],
     ["move.travel_to", { target: min, arrival: { horizontalRadius: 3 } }, /horizontalRadius/],
     ["move.step", { direction: "north", distance: 16.1 }, /distance/],
+    ["move.step", { direction: "north", distance: 1, allowStepUp: "yes" }, /allowStepUp/],
+    ["move.step", { direction: "north", distance: 1, sprint: true }, /sprint/],
     ["furnace.operate", { operation: "boil", item: "coal" }, /operation/],
     ["item.transfer", { direction: "deposit", container: { position: min }, item: "coal", count: 0 }, /count/],
     ["context__workspace", { operation: "create", anchors: Array(13).fill(min) }, /anchors/],

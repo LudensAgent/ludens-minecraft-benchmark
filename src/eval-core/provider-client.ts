@@ -58,14 +58,20 @@ function responsesInput(messages: readonly MindMessage[], cacheEnabled: boolean)
   return input;
 }
 
-function chatMessages(messages: readonly MindMessage[]) {
-  return messages.map(message => ({
+function chatMessages(messages: readonly MindMessage[], includeTrailingReasoningContent: boolean) {
+  const lastUserIndex = includeTrailingReasoningContent
+    ? messages.findLastIndex(message => message.role === "user")
+    : -1;
+  return messages.map((message, index) => ({
     role: message.role,
     content: message.content ?? (message.role === "assistant" && message.toolCalls?.length ? null : ""),
     tool_call_id: message.role === "tool" ? message.toolCallId : undefined,
     tool_calls: message.role === "assistant" ? message.toolCalls?.map(call => ({
       id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.arguments) },
     })) : undefined,
+    ...(includeTrailingReasoningContent && message.role === "assistant" && index > lastUserIndex
+      ? { reasoning_content: "" }
+      : {}),
   }));
 }
 
@@ -175,7 +181,7 @@ export function createBenchmarkProviderClient(options: OpenAiProviderClientOptio
           prompt_cache_key: options.promptCacheKey && request.sessionId
             ? `${request.sessionId}:${model}:${reasoning?.enabled ? "thinking" : "plain"}` : undefined,
         } : {
-          messages: chatMessages(request.messages),
+          messages: chatMessages(request.messages, deepseek && reasoning?.enabled === true),
           tools: request.tools?.map(tool => ({ type: "function", function: tool })),
           [deepseek ? "max_tokens" : "max_completion_tokens"]: request.maxOutputTokens,
           reasoning_effort: effort,

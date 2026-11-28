@@ -46,10 +46,10 @@ const aliases: Readonly<Record<string, string>> = {
 const fields: Readonly<Record<string, string>> = {
   "world.inspect_box": "min max origin size includeEmpty includeProperties maxVolume",
   "move.travel_to": "target arrival allowedModes targetSource budget editAuthorization timeoutMs",
-  "move.step": "direction distance maxDurationMs timeoutMs",
+  "move.step": "direction distance allowStepUp maxDurationMs timeoutMs",
   "furnace.operate": "action operation slot item count position expectedBlock container steps source destination closeContainer timeoutMs",
   "item.transfer": "direction container item count source destination cursorReturnSlot closeContainer timeoutMs",
-  "context__workspace": "operation op action anchors addAnchors workspaceId taskRef horizon parentMilestoneId agendaItemId parentWorkspaceId select activateFirst reopen summary goal exitCriterion switchKind switchReason milestones milestoneOps checklist currentMethod revisionReason checklistOps setDetour clearDetour promoteToParent removeAnchorIds needs expectedRevision lifecycle limit addFindings",
+  "context__workspace": "operation op action anchors addAnchors workspaceId taskRef horizon parentMilestoneId agendaItemId parentWorkspaceId select activateFirst reopen summary goal exitCriterion switchKind switchReason milestones milestoneOps checklist currentMethod revisionReason checklistOps setDetour clearDetour promoteToParent removeAnchorIds needs expectedRevision lifecycle limit addFindings addArtifactRefs addConflicts addConstraints addDecisionRefs addEvidenceRefs addPendingQueries addUncertainties",
 };
 
 function actionError(name: string, args: Args, allow = false): string | undefined {
@@ -99,12 +99,13 @@ function actionError(name: string, args: Args, allow = false): string | undefine
       return undefined;
     }
     case "move.step": {
-      const { direction, distance } = args;
+      const { direction, distance, allowStepUp } = args;
       const cardinal = typeof direction === "string" && /^(?:N|S|E|W|NE|NW|SE|SW|north|south|east|west|northeast|northwest|southeast|southwest)$/i.test(direction);
       const vector = record(direction) && !unknownField(direction, "x y z")
         && bounded(direction.x, -Number.MAX_VALUE, Number.MAX_VALUE) && bounded(direction.z, -Number.MAX_VALUE, Number.MAX_VALUE)
         && (direction.x !== 0 || direction.z !== 0) && (direction.y === undefined || direction.y === 0);
       if (!cardinal && !vector && !deferred(direction, allow)) return "Invalid direction";
+      if (allowStepUp !== undefined && typeof allowStepUp !== "boolean" && !deferred(allowStepUp, allow)) return "allowStepUp must be boolean";
       return deferred(distance, allow) || (bounded(distance, 0, 16) && distance > 0) ? undefined : "Invalid distance";
     }
     case "furnace.operate": {
@@ -145,7 +146,7 @@ function actionError(name: string, args: Args, allow = false): string | undefine
       break;
     }
     case "context__workspace": {
-      if (!["create", "update", "close", "read"].includes(String(args.operation ?? args.op ?? args.action))) return "Invalid workspace operation";
+      if (!["create", "select", "read", "update", "suspend", "close", "list"].includes(String(args.operation ?? args.op ?? args.action))) return "Invalid workspace operation";
       for (const key of ["anchors", "addAnchors"]) {
         const value = args[key];
         if (value !== undefined && (!Array.isArray(value) || value.length > 12)) return key + " must be an array of at most 12 items";

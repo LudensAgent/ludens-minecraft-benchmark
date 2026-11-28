@@ -150,12 +150,46 @@ for (const deepseek of [false, true]) {
     assert.deepEqual(body.thinking, deepseek ? { type: "enabled" } : undefined);
     assert.deepEqual(bodies[1]?.thinking, deepseek ? { type: "disabled" } : undefined);
     assert.deepEqual(body.messages, [
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "earlier", type: "function", function: { name: "move", arguments: "{}" } }],
+        ...(deepseek ? { reasoning_content: "" } : {}),
+      },
+      { role: "tool", content: "moved", tool_call_id: "earlier" },
+    ]);
+    assert.deepEqual(bodies[1]?.messages, [
       { role: "assistant", content: null, tool_calls: [{ id: "earlier", type: "function", function: { name: "move", arguments: "{}" } }] },
       { role: "tool", content: "moved", tool_call_id: "earlier" },
     ]);
     assert.deepEqual(body.tools, [{ type: "function", function: request.tools[0] }]);
   });
 }
+
+test("DeepSeek thinking attaches reasoning_content only to assistant turns after the last user message", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const provider = createBenchmarkProviderClient({
+    id: "deepseek", baseUrl: "https://example.test/v1", reasoningDialect: "deepseek",
+    defaultReasoning: { enabled: true, effort: "low" },
+    fetch: async (_, options) => {
+      bodies.push(JSON.parse(String(options?.body)));
+      return Response.json({ choices: [{ message: { content: "ok" } }] });
+    },
+  });
+  await provider.generate({
+    messages: [
+      { role: "system", content: "sys" },
+      { role: "assistant", content: "earlier-turn", toolCalls: [{ id: "t1", name: "move", arguments: {} }] },
+      { role: "tool", toolCallId: "t1", content: "r1" },
+      { role: "user", content: "latest user turn" },
+      { role: "assistant", content: null, toolCalls: [{ id: "t2", name: "move", arguments: {} }] },
+      { role: "tool", toolCallId: "t2", content: "r2" },
+    ],
+  });
+  const messages = bodies[0]?.messages as Record<string, unknown>[];
+  assert.equal(Object.hasOwn(messages[1]!, "reasoning_content"), false);
+  assert.equal(messages[4]?.reasoning_content, "");
+});
 
 test("provider forwards caller cancellation and enforces its deadline", async () => {
   const controller = new AbortController();

@@ -69,6 +69,10 @@ test("adapter-contract checks core structures and uses the injected validator", 
     { label: "missing execute name", call: call("skill__execute", {}), points: 0 },
     { label: "invalid direct sequence", call: call("skill__sequence", { steps: [] }), points: 0 },
     { label: "empty queue", call: call("skill__queue_next", {}), points: 0 },
+    { label: "queue invalid operation", call: call("skill__queue_next", { operation: "drop" }), points: 0 },
+    { label: "queue clear without skill", call: call("skill__queue_next", { operation: "clear", thought: "clear stale queue" }), points: 100 },
+    { label: "queue read without skill", call: call("skill__queue_next", { operation: "read" }), points: 100 },
+    { label: "queue set missing skill", call: call("skill__queue_next", { operation: "set" }), points: 0 },
     { label: "queue sequence", call: call("skill__queue_next", { steps: [{ id: "read", skill: "inspect" }] }), points: 100 },
     { label: "queue action", call: call("skill__queue_next", { name: "inspect" }), points: 100 },
     { label: "missing workspace operation", call: call("context__workspace", {}), points: 0 },
@@ -81,7 +85,14 @@ test("adapter-contract checks core structures and uses the injected validator", 
     assert.equal(result.hardScore, example.points, example.label);
     if (example.label === "adapter rejection") assert.match(result.checkerResults[0]?.reason ?? "", /fixture adapter/);
   }
-  assert.deepEqual(observed, ["skill__queue_next", "skill__queue_next", "context__workspace", "skill__execute"]);
+  assert.deepEqual(observed, [
+    "skill__queue_next",
+    "skill__queue_next",
+    "skill__queue_next",
+    "skill__queue_next",
+    "context__workspace",
+    "skill__execute",
+  ]);
 });
 
 test("sequence checks reject invalid steps, duplicate IDs, and forward or self references", () => {
