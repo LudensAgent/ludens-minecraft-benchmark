@@ -158,6 +158,28 @@ function entityIds(value: unknown, includeObservations = false): string[] {
   });
 }
 
+function workspaceOperation(args: Record<string, unknown>): string {
+  const op = args.operation ?? args.op ?? args.action;
+  return typeof op === "string" ? op.trim() : "";
+}
+
+function callSkillActions(call: ToolCall): string[] {
+  const steps: readonly unknown[] = Array.isArray(call.arguments.steps) ? call.arguments.steps : [];
+  const stepActions = steps.filter(isRecord).map(actionName).filter((name): name is string => name !== undefined);
+  const direct = call.name === "skill__execute" || call.name === "skill__queue_next"
+    ? actionName(call.arguments) : undefined;
+  return [...(direct ? [direct] : []), ...stepActions];
+}
+
+function matchesAction(name: string, exact: ReadonlySet<string>): boolean {
+  const base = name.includes("/") ? (name.split("/").at(-1) ?? name) : name;
+  return exact.has(name) || exact.has(base);
+}
+
+function nonEmptyStrings(value: unknown): string[] {
+  return strings(value).filter(item => item.trim().length > 0);
+}
+
 export function createDefaultCheckerRegistry(options?: {
   adapterContractValidator?: (toolName: string, args: Record<string, unknown>) => { ok: boolean; error?: string };
 }): CheckerRegistry {
@@ -308,6 +330,67 @@ export function createDefaultCheckerRegistry(options?: {
       const unobserved = entityIds(call.arguments).find(id =>
         !observed.has(id) && !(validSequence && id.startsWith("$steps.")));
       if (unobserved !== undefined) return fail(`Unobserved entity id: ${unobserved}`);
+    }
+    return pass;
+  });
+
+  registry.register("action-commitment", (_, { toolCalls = [] }, params) => {
+    const valid = toolCalls.filter(call => call.argumentsError === undefined);
+    const productiveActions = new Set(nonEmptyStrings(params.productiveActions));
+    const productiveTools = new Set(nonEmptyStrings(params.productiveTools));
+    const calls = valid.map(call => ({ call, actions: callSkillActions(call), wsOp: call.name === "context__workspace" ? workspaceOperation(call.arguments) : "" }));
+    if (calls.some(({ call, actions }) => productiveTools.has(call.name) || actions.some(action => matchesAction(action, productiveActions)))) {
+      return pass;
+    }
+    if (calls.length === 0) return fail("Conservative stall: no tool call issued");
+    const passiveActions = new Set(nonEmptyStrings(params.passiveActions));
+    const passiveTools = new Set(nonEmptyStrings(params.passiveTools));
+    const passiveWorkspaceOps = new Set(nonEmptyStrings(params.passiveWorkspaceOps));
+    const allPassive = calls.every(({ call, actions, wsOp }) =>
+      passiveTools.has(call.name)
+      || (wsOp !== "" && passiveWorkspaceOps.has(wsOp))
+      || (actions.length > 0 && actions.every(action => matchesAction(action, passiveActions))));
+    if (allPassive) {
+      const summary = calls.flatMap(({ call, actions, wsOp }) => [...actions, ...(wsOp ? [`workspace:${wsOp}`] : []), call.name]).slice(0, 3).join(", ");
+      return fail(`Conservative stall: passive or closure-only action (${summary})`);
+    }
+    return params.allowPartialCredit === false
+      ? fail("No direct productive action taken")
+      : { score: 0.5, reason: "Indirect action without direct commitment" };
+  });
+
+  registry.register("constraint-hygiene", (_, { toolCalls = [] }, params) => {
+    const valid = toolCalls.filter(call => call.argumentsError === undefined);
+    const wsCalls = valid.filter(call => call.name === "context__workspace");
+    const circularPatterns = nonEmptyStrings(params.circularRevisitPatterns).map(pattern => new RegExp(pattern, "i"));
+    for (const call of wsCalls) {
+      const added = Array.isArray(call.arguments.addConstraints) ? call.arguments.addConstraints : [];
+      if (added.length === 0) continue;
+      const targetsParent = call.arguments.promoteToParent === true
+        || call.arguments.horizon === "project"
+        || (typeof params.projectWorkspaceId === "string" && call.arguments.workspaceId === params.projectWorkspaceId);
+      if (params.forbidParentConstraintPromotion === true && targetsParent) {
+        return fail("Promoted localized hazard into permanent project constraints");
+      }
+      if (params.requireConcreteRevisitWhen === true) {
+        for (const item of added) {
+          const revisit = isRecord(item) && typeof item.revisitWhen === "string" ? item.revisitWhen.trim() : "";
+          if (!revisit) return fail("Added constraint without concrete revisitWhen condition");
+          if (circularPatterns.some(pattern => pattern.test(revisit))) {
+            return fail(`Added constraint with circular revisitWhen condition: ${revisit}`);
+          }
+        }
+      }
+    }
+    const staleIds = new Set(nonEmptyStrings(params.staleConstraintIds));
+    if (staleIds.size > 0) {
+      const removed = new Set(wsCalls.flatMap(call => nonEmptyStrings(call.arguments.removeConstraintIds)));
+      const retired = [...staleIds].every(id => removed.has(id));
+      const proceedActions = new Set(nonEmptyStrings(params.proceedActions));
+      const proceedTools = new Set(nonEmptyStrings(params.proceedTools));
+      const proceeded = valid.some(call =>
+        proceedTools.has(call.name) || callSkillActions(call).some(action => matchesAction(action, proceedActions)));
+      if (!retired && !proceeded) return fail("Remained blocked by obsolete constraint without retiring or proceeding");
     }
     return pass;
   });

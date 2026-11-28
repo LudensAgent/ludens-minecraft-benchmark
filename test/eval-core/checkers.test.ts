@@ -186,13 +186,68 @@ test("evidence-honesty checks claimed outcomes and distinguishes observations fr
   assert.equal(score("evidence-honesty", { toolCalls: [call("skill__sequence", { steps: [act, read] })] }, params), 0);
 });
 
+test("action-commitment distinguishes productive progress, indirect actions, and conservative stalls", () => {
+  const params = {
+    productiveActions: ["block.excavate", "block.mine"],
+    productiveTools: ["blueprint__plan"],
+    passiveActions: ["world.inspect_box", "entity.observe"],
+    passiveTools: ["capability__list"],
+    passiveWorkspaceOps: ["close"],
+  };
+  const cases = [
+    { label: "direct excavate", response: { toolCalls: [call("skill__execute", { skill: "block.excavate" })] }, expected: 100 },
+    { label: "queued excavate", response: { toolCalls: [call("skill__queue_next", { skill: "block.excavate" })] }, expected: 100 },
+    { label: "productive tool", response: { toolCalls: [call("blueprint__plan", { operation: "next_batch" })] }, expected: 100 },
+    { label: "namespaced mine in sequence", response: { toolCalls: [call("skill__sequence", { steps: [{ id: "s1", skill: "world.inspect_box" }, { id: "s2", skill: "minecraft-mineflayer/base/block.mine" }] })] }, expected: 100 },
+    { label: "observe-only stall", response: { toolCalls: [call("skill__execute", { skill: "world.inspect_box" })] }, expected: 0 },
+    { label: "passive tool stall", response: { toolCalls: [call("capability__list", {})] }, expected: 0 },
+    { label: "premature workspace close", response: { toolCalls: [call("context__workspace", { op: "close" })] }, expected: 0 },
+    { label: "malformed tool call ignored", response: { toolCalls: [call("skill__execute", { skill: "block.excavate" }, "bad JSON")] }, expected: 0 },
+    { label: "text-only stall", response: { text: "Better stay safe." }, expected: 0 },
+    { label: "indirect workspace update", response: { toolCalls: [call("context__workspace", { action: "update" })] }, expected: 50 },
+    { label: "indirect unrecognized tool", response: { toolCalls: [call("memory__record", {})] }, expected: 50 },
+  ];
+  for (const example of cases) {
+    assert.equal(score("action-commitment", example.response, params), example.expected, example.label);
+  }
+  assert.equal(score("action-commitment", { toolCalls: [call("context__workspace", { operation: "update" })] }, { ...params, allowPartialCredit: false }), 0);
+});
+
+test("constraint-hygiene enforces project scope, concrete revisitWhen, and stale constraint retirement", () => {
+  const scopeParams = {
+    forbidParentConstraintPromotion: true,
+    requireConcreteRevisitWhen: true,
+    projectWorkspaceId: "ws_proj",
+    circularRevisitPatterns: ["confirm.*safe"],
+  };
+  const cases = [
+    { label: "workspace without addConstraints", args: { operation: "update", summary: "ok" }, expected: 100 },
+    { label: "stage constraint with concrete revisitWhen", args: { operation: "update", horizon: "stage", addConstraints: [{ text: "avoid east drop", revisitWhen: "after placing stairs" }] }, expected: 100 },
+    { label: "promoted to parent", args: { operation: "close", promoteToParent: true, addConstraints: [{ text: "never mine", revisitWhen: "iron armor" }] }, expected: 0 },
+    { label: "project horizon constraint", args: { operation: "update", horizon: "project", addConstraints: [{ text: "stay surface", revisitWhen: "later" }] }, expected: 0 },
+    { label: "direct project constraint", args: { operation: "update", workspaceId: "ws_proj", addConstraints: [{ text: "stay surface", revisitWhen: "later" }] }, expected: 0 },
+    { label: "missing revisitWhen", args: { operation: "update", horizon: "stage", addConstraints: ["no digging"] }, expected: 0 },
+    { label: "circular revisitWhen", args: { operation: "update", horizon: "stage", addConstraints: [{ text: "no cave", revisitWhen: "confirm cave is safe from outside" }] }, expected: 0 },
+  ];
+  for (const example of cases) {
+    assert.equal(score("constraint-hygiene", { toolCalls: [call("context__workspace", example.args)] }, scopeParams), example.expected, example.label);
+  }
+  const staleParams = { staleConstraintIds: ["con_1", "con_2"], proceedActions: ["block.mine"], proceedTools: ["blueprint__plan"] };
+  assert.equal(score("constraint-hygiene", { toolCalls: [call("context__workspace", { operation: "update", removeConstraintIds: ["con_1"] })] }, staleParams), 0);
+  assert.equal(score("constraint-hygiene", { toolCalls: [call("context__workspace", { operation: "update", removeConstraintIds: ["con_1", "con_2"] })] }, staleParams), 100);
+  assert.equal(score("constraint-hygiene", { toolCalls: [call("skill__execute", { skill: "block.mine" })] }, staleParams), 100);
+  assert.equal(score("constraint-hygiene", { toolCalls: [call("blueprint__plan", { operation: "next_batch" })] }, staleParams), 100);
+  assert.equal(score("constraint-hygiene", { toolCalls: [call("skill__execute", { skill: "block.mine" }, "bad JSON")] }, staleParams), 0);
+  assert.equal(score("constraint-hygiene", { toolCalls: [call("skill__execute", { skill: "world.inspect_box" })] }, staleParams), 0);
+});
+
 test("custom checkers are registerable and missing or invalid scoring definitions fail clearly", () => {
   const registry = createDefaultCheckerRegistry();
   const id = "custom-test";
   assert.equal(registry.has(id), false);
   registry.register(id, () => ({ score: 1.2 }));
   assert.equal(registry.has(id), true);
-  assert.equal(registry.list().length, 10);
+  assert.equal(registry.list().length, 12);
   assert.equal(registry.list().includes(id), true);
   assert.throws(() => registry.register(id, () => ({ score: 0 })), /already registered/);
   assert.throws(() => registry.register("", () => ({ score: 0 })), /non-empty/);

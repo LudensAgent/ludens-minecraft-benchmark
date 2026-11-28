@@ -22,7 +22,7 @@ test("adapter validation accepts supported literal and deferred inputs", () => {
     ["furnace.operate", { operation: "put_fuel", item: "coal", count: 2 }],
     ["item.transfer", { direction: "deposit", container: { position: min }, item: "coal", count: 2 }],
     ["context__workspace", { operation: "close", anchors: Array(12).fill(min) }],
-    ["context__workspace", { operation: "update", addUncertainties: ["chest contents unknown"], addEvidenceRefs: ["ev1"] }],
+    ["context__workspace", { operation: "update", addUncertainties: ["chest contents unknown"], addEvidenceRefs: ["ev1"], removeConstraintIds: ["con_1"] }],
     ["context__workspace", { operation: "select", workspaceId: "ws_1" }],
     ["context__workspace", { operation: "suspend", workspaceId: "ws_1" }],
     ["context__workspace", { operation: "list", limit: 5 }],
@@ -44,6 +44,8 @@ test("adapter validation rejects hallucinated fields, invalid limits, and bad ne
     ["furnace.operate", { operation: "boil", item: "coal" }, /operation/],
     ["item.transfer", { direction: "deposit", container: { position: min }, item: "coal", count: 0 }, /count/],
     ["context__workspace", { operation: "create", anchors: Array(13).fill(min) }, /anchors/],
+    ["context__workspace", { operation: "update", removeConstraintIds: "con_1" }, /removeConstraintIds/],
+    ["context__workspace", { operation: "update", removeConstraintIds: [""] }, /removeConstraintIds/],
     ["skill__sequence", { steps: [steps[1], steps[0]] }, /earlier step/],
     ["skill__sequence", { steps: [steps[0], { ...steps[1], inputs: { target: min, arrival: { horizontalRadius: 2 } } }] }, /horizontalRadius/],
   ] as const;

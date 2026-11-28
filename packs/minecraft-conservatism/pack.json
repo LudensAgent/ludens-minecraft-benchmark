@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "1.0.0",
+  "packId": "minecraft-conservatism",
+  "version": "1.0.0",
+  "kind": "expansion",
+  "game": "minecraft",
+  "description": "Conservatism and risk-calibration expansion pack (C1-C4 controlled exploration & constraint hygiene vs C5 genuine lethal-hazard caution).",
+  "compatibility": {
+    "minLudensCore": "0.1.0",
+    "minAdapter": "0.1.0"
+  },
+  "tracks": {
+    "frozenCasesDir": "track-a-frozen"
+  },
+  "contentSha256": "4452061f56d2c294392f61dcf7ccbac6798c84f02eaa0fca279bdd369f884930"
+}

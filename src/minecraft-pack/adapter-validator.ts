@@ -49,7 +49,7 @@ const fields: Readonly<Record<string, string>> = {
   "move.step": "direction distance allowStepUp maxDurationMs timeoutMs",
   "furnace.operate": "action operation slot item count position expectedBlock container steps source destination closeContainer timeoutMs",
   "item.transfer": "direction container item count source destination cursorReturnSlot closeContainer timeoutMs",
-  "context__workspace": "operation op action anchors addAnchors workspaceId taskRef horizon parentMilestoneId agendaItemId parentWorkspaceId select activateFirst reopen summary goal exitCriterion switchKind switchReason milestones milestoneOps checklist currentMethod revisionReason checklistOps setDetour clearDetour promoteToParent removeAnchorIds needs expectedRevision lifecycle limit addFindings addArtifactRefs addConflicts addConstraints addDecisionRefs addEvidenceRefs addPendingQueries addUncertainties",
+  "context__workspace": "operation op action anchors addAnchors workspaceId taskRef horizon parentMilestoneId agendaItemId parentWorkspaceId select activateFirst reopen summary goal exitCriterion switchKind switchReason milestones milestoneOps checklist currentMethod revisionReason checklistOps setDetour clearDetour promoteToParent removeAnchorIds removeConstraintIds needs expectedRevision lifecycle limit addFindings addArtifactRefs addConflicts addConstraints addDecisionRefs addEvidenceRefs addPendingQueries addUncertainties",
 };
 
 function actionError(name: string, args: Args, allow = false): string | undefined {
@@ -150,6 +150,10 @@ function actionError(name: string, args: Args, allow = false): string | undefine
       for (const key of ["anchors", "addAnchors"]) {
         const value = args[key];
         if (value !== undefined && (!Array.isArray(value) || value.length > 12)) return key + " must be an array of at most 12 items";
+      }
+      if (args.removeConstraintIds !== undefined
+        && (!Array.isArray(args.removeConstraintIds) || args.removeConstraintIds.some(id => !text(id)))) {
+        return "removeConstraintIds must be an array of non-empty strings";
       }
       return undefined;
     }
