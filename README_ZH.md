@@ -20,7 +20,7 @@
 
 在 `reasoning_effort=low` 配置下，对 5 组模型运行 `minecraft-base@1.0.0`（60 条冻结帧 + 2×30 次串行回放）与 `minecraft-conservatism@1.0.0`（16 条保守度/风险校准用例）的参考对比：
 
-![Ludens Minecraft Benchmark — 5-Model Reference Results](docs/assets/benchmark-results-overview.png)
+![Ludens Minecraft Benchmark — 5 模型参考实测对比](docs/assets/benchmark-results-overview-zh.png)
 
 ## 核心特性
 
@@ -203,7 +203,9 @@ ludens-minecraft-benchmark/
 │   └── build-conservatism-pack.ts    # minecraft-conservatism@1.0.0 确定性生成脚本
 ├── docs/
 │   ├── LUDENS_MINECRAFT_BENCHMARK_DESIGN.md
-│   └── assets/benchmark-results-overview.png
+│   └── assets/
+│       ├── benchmark-results-overview.png
+│       └── benchmark-results-overview-zh.png
 └── test/                             # 单元与端到端测试套件（node:test）
 ```
 

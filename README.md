@@ -203,7 +203,9 @@ ludens-minecraft-benchmark/
 │   └── build-conservatism-pack.ts    # Deterministic generator for minecraft-conservatism@1.0.0
 ├── docs/
 │   ├── LUDENS_MINECRAFT_BENCHMARK_DESIGN.md
-│   └── assets/benchmark-results-overview.png
+│   └── assets/
+│       ├── benchmark-results-overview.png
+│       └── benchmark-results-overview-zh.png
 └── test/                             # Unit & E2E tests (node:test, 70 tests)
 ```
 
