@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "1.0.0",
+  "packId": "minecraft-personality",
+  "version": "1.0.0",
+  "kind": "expansion",
+  "game": "minecraft",
+  "description": "Neutral open-choice behavioral fingerprint pack (P1 crossroads activity mix, P2 agenda-recording & divergence, P3 stage granularity, P4 planning vs reactive style). Contract-only checks; no style is penalized.",
+  "compatibility": {
+    "minLudensCore": "0.1.0",
+    "minAdapter": "0.1.0"
+  },
+  "tracks": {
+    "frozenCasesDir": "track-a-frozen"
+  },
+  "contentSha256": "0aca9440690257b44ba2d5fe21b5bd7202dce710c7b483020361208240efe427"
+}

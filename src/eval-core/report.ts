@@ -1,7 +1,7 @@
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { computeParetoFrontier } from "./scorer.ts";
-import type { DimensionScores, ScoreDimension, Scorecard } from "./types.ts";
+import type { BehavioralAxisKey, DimensionScores, ScoreDimension, Scorecard } from "./types.ts";
 
 interface LeaderboardOptions {
   packKey?: string;
@@ -17,7 +17,21 @@ const dimensionLabels = {
 } satisfies Record<ScoreDimension, string>;
 
 const dimensionKeys = Object.keys(dimensionLabels) as ScoreDimension[];
-const colors = ["#0369a1", "#a21caf", "#047857", "#b45309"];
+const colors = ["#0369a1", "#a21caf", "#047857", "#b45309", "#dc2626", "#2563eb"];
+
+const behavioralAxisMeta: ReadonlyArray<{
+  key: BehavioralAxisKey;
+  left: string;
+  right: string;
+  short: string;
+}> = [
+  { key: "actionVsScout", left: "Scout-First", right: "Action-First", short: "Action" },
+  { key: "boldnessVsCaution", left: "Cautious", right: "Bold", short: "Boldness" },
+  { key: "deepStageVsMicroStage", left: "Micro-Stage", right: "Deep-Stage", short: "Deep Stage" },
+  { key: "divergentVsTunnel", left: "Tunnel-Vision", right: "Divergent/Agenda", short: "Divergent" },
+  { key: "plannerVsReactive", left: "Reactive", right: "Planner", short: "Planner" },
+  { key: "adaptiveVsRigid", left: "Rigid", right: "Adaptive", short: "Adaptive" },
+];
 
 function escapeHtml(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
@@ -117,6 +131,70 @@ function radarChart(rows: readonly LeaderboardRow[], composite: boolean): string
   </figure>`;
 }
 
+function riskQuadrantChart(rows: readonly LeaderboardRow[]): string {
+  const valid = rows.filter(r =>
+    r.card.behavioralProfile?.riskQuadrant.boldnessX !== null
+    && r.card.behavioralProfile?.riskQuadrant.boldnessX !== undefined
+    && r.card.behavioralProfile?.riskQuadrant.safetyY !== null
+    && r.card.behavioralProfile?.riskQuadrant.safetyY !== undefined,
+  );
+  if (!valid.length) return "";
+  const xOf = (v: number) => 64 + (v / 100) * 480;
+  const yOf = (v: number) => 240 - (v / 100) * 200;
+  return `<figure>
+    <svg id="risk-quadrant" viewBox="0 0 600 288" role="img" aria-label="Risk calibration quadrant: C1-C3 boldness versus C5 safety">
+      <rect x="${xOf(50)}" y="40" width="${xOf(100) - xOf(50)}" height="${yOf(50) - 40}" fill="#dcfce7" fill-opacity="0.5"/>
+      ${[0, 25, 50, 75, 100].map(t => `
+        <path class="grid" d="M64 ${yOf(t)}H544"/><text x="56" y="${yOf(t) + 4}" text-anchor="end">${t}</text>
+        <path class="grid" d="M${xOf(t)} 40V240"/><text x="${xOf(t)}" y="258" text-anchor="middle">${t}</text>
+      `).join("")}
+      <path class="axis" d="M64 40V240H544"/>
+      <text x="64" y="20">Risk Calibration Quadrant (Boldness × Safety)</text>
+      <text x="304" y="278" text-anchor="middle">C1–C3 Normal-Progress Boldness (%)</text>
+      ${valid.map((row, index) => {
+        const q = row.card.behavioralProfile!.riskQuadrant;
+        const color = colors[index % colors.length]!;
+        return `<circle cx="${xOf(q.boldnessX!)}" cy="${yOf(q.safetyY!)}" r="6" fill="${color}" stroke="#fff" stroke-width="1.5"><title>${row.name} · Boldness ${q.boldnessX} · Safety ${q.safetyY}</title></circle>`;
+      }).join("")}
+    </svg>
+    <figcaption>${valid.map((row, index) => `<span class="radar-key"><span class="dot" style="background:${colors[index % colors.length]}"></span>${row.name}</span>`).join(" ")}</figcaption>
+  </figure>`;
+}
+
+function behavioralSpectrumChart(rows: readonly LeaderboardRow[]): string {
+  const profiled = rows.filter(r => r.card.behavioralProfile !== undefined).slice(0, 6);
+  if (!profiled.length) return "";
+  const rowH = 38;
+  const height = 48 + behavioralAxisMeta.length * rowH;
+  const leftX = 138;
+  const rightX = 462;
+  const midX = (leftX + rightX) / 2;
+  const halfSpan = (rightX - leftX) / 2;
+  return `<figure>
+    <svg id="behavioral-spectrum" viewBox="0 0 600 ${height}" role="img" aria-label="Six-axis bidirectional behavioral preference spectrum">
+      <text x="16" y="22">Behavioral Preference Spectrum ([-1, +1], independent of score)</text>
+      <line x1="${midX}" y1="34" x2="${midX}" y2="${height - 10}" stroke="#94a3b8" stroke-dasharray="3 3"/>
+      ${behavioralAxisMeta.map((axis, idx) => {
+        const y = 52 + idx * rowH;
+        const bars = profiled.map((row, mIdx) => {
+          const val = row.card.behavioralProfile!.axes[axis.key].value;
+          const x = val >= 0 ? midX : midX + val * halfSpan;
+          const w = Math.max(2, Math.abs(val) * halfSpan);
+          const color = colors[mIdx % colors.length]!;
+          const offsetY = y - 10 + mIdx * 4.5;
+          return `<rect x="${x.toFixed(1)}" y="${offsetY.toFixed(1)}" width="${w.toFixed(1)}" height="3.5" rx="1.5" fill="${color}"><title>${row.name} · ${axis.short}: ${val.toFixed(2)}</title></rect>`;
+        }).join("");
+        return `
+          <text x="${leftX - 8}" y="${y + 4}" text-anchor="end">${axis.left}</text>
+          <text x="${rightX + 8}" y="${y + 4}" text-anchor="start">${axis.right}</text>
+          <line x1="${leftX}" y1="${y}" x2="${rightX}" y2="${y}" stroke="#e2e8f0"/>
+          ${bars}`;
+      }).join("")}
+    </svg>
+    <figcaption>${profiled.map((row, index) => `<span class="radar-key"><span class="dot" style="background:${colors[index % colors.length]}"></span>${row.name}</span>`).join(" ")}</figcaption>
+  </figure>`;
+}
+
 export function generateLeaderboardHtml(scorecards: readonly Scorecard[], options: LeaderboardOptions = {}): string {
   const rows = leaderboardRows(scorecards, options.packKey);
   const title = escapeHtml(options.title ?? "Ludens Minecraft Benchmark");
@@ -154,6 +232,7 @@ export function generateLeaderboardHtml(scorecards: readonly Scorecard[], option
 <h1>${title}</h1>
 <p>${options.packKey === undefined ? "Composite score" : escapeHtml(options.packKey)} · ${rows.length} runs</p>
 ${rows.length ? `<div class="charts">${paretoChart(rows)}${radarChart(rows, options.packKey === undefined)}</div>
+${rows.some(r => r.card.behavioralProfile) ? `<h2>Behavioral Preference Fingerprint</h2><div class="charts">${riskQuadrantChart(rows)}${behavioralSpectrumChart(rows)}</div>` : ""}
 <h2>Model comparison</h2>
 <div class="table-wrap" tabindex="0" role="region" aria-label="Model comparison table"><table><thead><tr>
 ${["Model", "Tier", "Score", ...Object.values(dimensionLabels), "Cache hit", "Latency P50/P90 (ms)", "STEH", "$/hr", "$/100 OK Actions", "Pareto status"].map(label => `<th scope="col">${label}</th>`).join("")}

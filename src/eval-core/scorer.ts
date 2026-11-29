@@ -132,7 +132,7 @@ export function computeParetoFrontier<T extends ParetoPoint>(points: readonly T[
   }));
 }
 
-export function buildScorecard(input: Pick<Scorecard, "runId" | "target" | "economics" | "diagnostics"> & {
+export function buildScorecard(input: Pick<Scorecard, "runId" | "target" | "economics" | "diagnostics" | "behavioralProfile"> & {
   packs: readonly {
     manifest: Pick<BenchmarkPackManifest, "packId" | "version" | "kind" | "contentSha256">;
     score: PackScoreSummary;
@@ -158,5 +158,6 @@ export function buildScorecard(input: Pick<Scorecard, "runId" | "target" | "econ
     scores: { compositeScore, byPack },
     economics: input.economics,
     diagnostics: input.diagnostics,
+    ...(input.behavioralProfile ? { behavioralProfile: input.behavioralProfile } : {}),
   };
 }

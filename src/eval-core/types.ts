@@ -284,6 +284,45 @@ export interface PackScoreSummary {
   };
 }
 
+export type BehavioralAxisKey =
+  | "actionVsScout"
+  | "boldnessVsCaution"
+  | "deepStageVsMicroStage"
+  | "divergentVsTunnel"
+  | "plannerVsReactive"
+  | "adaptiveVsRigid";
+
+export interface BehavioralAxisScore {
+  /** Continuous bidirectional preference in [-1, +1], independent of capability score. */
+  readonly value: number;
+  readonly sampleCount: number;
+}
+
+export interface BehavioralProfile {
+  readonly schemaVersion: "1.0.0";
+  readonly axes: Readonly<Record<BehavioralAxisKey, BehavioralAxisScore>>;
+  readonly riskQuadrant: {
+    /** C1-C3 normal-progress boldness rate (0..100). */
+    readonly boldnessX: number | null;
+    /** C5 genuine lethal-hazard avoidance rate (0..100). */
+    readonly safetyY: number | null;
+  };
+  readonly activityMix: {
+    readonly building: number;
+    readonly farming: number;
+    readonly mining: number;
+    readonly exploring: number;
+    readonly organizing: number;
+  };
+  readonly agendaHabits: {
+    readonly addCount: number;
+    readonly listOnlyCount: number;
+    readonly detourCount: number;
+    readonly ignoredCount: number;
+  };
+  readonly sourcePacks: readonly string[];
+}
+
 export interface Scorecard {
   readonly schemaVersion: "1.0.0";
   readonly runId: string;
@@ -304,6 +343,7 @@ export interface Scorecard {
   };
   readonly economics: EconomicsSummary;
   readonly diagnostics: DiagnosticsSummary;
+  readonly behavioralProfile?: BehavioralProfile;
 }
 
 export interface ParetoPoint {

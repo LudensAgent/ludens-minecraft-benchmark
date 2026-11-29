@@ -251,6 +251,7 @@ test("malformed provider envelopes reject instead of scoring as empty successful
     ["responses", null, /Invalid provider response/],
     ["responses", {}, /missing output/],
     ["chat_completions", { choices: [] }, /missing a choice message/],
+    ["anthropic_messages", {}, /missing content/],
   ] as const) {
     const provider = createBenchmarkProviderClient({
       id: "provider", baseUrl: "https://example.test/v1", apiMode,
@@ -258,4 +259,78 @@ test("malformed provider envelopes reject instead of scoring as empty successful
     });
     await assert.rejects(provider.generate({ messages: [] }), message);
   }
+});
+
+test("Anthropic Messages API merges tool/user turns, caps cache breakpoints, and totals input tokens", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const provider = createBenchmarkProviderClient({
+    id: "anthropic",
+    baseUrl: "https://example.test/v1",
+    apiKey: "test-key",
+    apiMode: "anthropic_messages",
+    promptCacheKey: true,
+    defaultReasoning: { enabled: true, effort: "low" },
+    fetch: async (url, options) => {
+      assert.equal(String(url), "https://example.test/v1/messages");
+      const headers = new Headers(options?.headers);
+      assert.equal(headers.get("x-api-key"), "test-key");
+      assert.equal(headers.get("anthropic-version"), "2023-06-01");
+      assert.equal(headers.get("authorization"), null);
+      bodies.push(JSON.parse(String(options?.body)));
+      return Response.json({
+        model: "claude-opus-5-5",
+        service_tier: "standard",
+        content: [
+          { type: "text", text: "planning" },
+          { type: "tool_use", id: "call_1", name: "skill__execute", input: { skill: "block.mine" } },
+        ],
+        usage: {
+          input_tokens: 120,
+          cache_creation_input_tokens: 800,
+          cache_read_input_tokens: 9080,
+          output_tokens: 55,
+          output_tokens_details: { thinking_tokens: 15 },
+        },
+      });
+    },
+  });
+
+  const result = await provider.generate({
+    model: "claude-opus-5-5",
+    maxOutputTokens: 512,
+    tools: [
+      { name: "skill__execute", description: "Execute skill", parameters: { type: "object", properties: {} } },
+    ],
+    messages: [
+      { role: "system", content: "System instructions" },
+      { role: "user", content: "<runtime_context>\nturn 1" },
+      { role: "assistant", content: null, toolCalls: [{ id: "prev_1", name: "skill__execute", arguments: { skill: "move" } }] },
+      { role: "tool", toolCallId: "prev_1", content: "{\"ok\":true}" },
+      { role: "user", content: "<runtime_context>\nturn 2" },
+    ],
+  });
+
+  assert.equal(result.text, "planning");
+  assert.equal(result.serviceTier, "default");
+  assert.deepEqual(result.toolCalls, [{ id: "call_1", name: "skill__execute", arguments: { skill: "block.mine" } }]);
+  assert.deepEqual(result.usage, {
+    inputTokens: 10000,
+    outputTokens: 55,
+    cacheReadTokens: 9080,
+    cacheWriteTokens: 800,
+    reasoningTokens: 15,
+  });
+
+  const body = bodies[0]!;
+  assert.equal(body.max_tokens, 512);
+  assert.deepEqual(body.output_config, { effort: "low" });
+  const sys = body.system as Array<Record<string, unknown>>;
+  assert.deepEqual(sys[0]?.cache_control, { type: "ephemeral" });
+  const msgs = body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+  assert.equal(msgs.length, 3);
+  assert.deepEqual(msgs.map(m => m.role), ["user", "assistant", "user"]);
+  assert.equal(msgs[2]!.content.length, 2);
+  assert.equal(msgs[2]!.content[0]?.type, "tool_result");
+  assert.deepEqual(msgs[2]!.content[0]?.cache_control, { type: "ephemeral" });
+  assert.equal(msgs[2]!.content[1]?.type, "text");
 });

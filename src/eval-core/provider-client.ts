@@ -4,7 +4,7 @@ export interface OpenAiProviderClientOptions {
   id: string;
   baseUrl: string;
   apiKey?: string;
-  apiMode?: "responses" | "chat_completions";
+  apiMode?: "responses" | "chat_completions" | "anthropic_messages";
   promptCacheKey?: boolean;
   serviceTier?: ServiceTier;
   reasoningDialect?: "openai" | "deepseek";
@@ -145,12 +145,164 @@ function parseResponse(value: unknown, responses: boolean): ModelResponse {
   };
 }
 
+type AnthropicCacheControl = { type: "ephemeral" };
+type AnthropicContentBlock =
+  | { type: "text"; text: string; cache_control?: AnthropicCacheControl }
+  | { type: "tool_use"; id: string; name: string; input: Record<string, unknown>; cache_control?: AnthropicCacheControl }
+  | { type: "tool_result"; tool_use_id: string; content: string; cache_control?: AnthropicCacheControl };
+
+type AnthropicMessage = {
+  role: "user" | "assistant";
+  content: AnthropicContentBlock[];
+};
+
+function anthropicPayload(
+  messages: readonly MindMessage[],
+  tools: readonly { name: string; description: string; parameters: Record<string, unknown> }[] | undefined,
+  cacheEnabled: boolean,
+) {
+  const systemBlocks: Array<{ type: "text"; text: string; cache_control?: AnthropicCacheControl }> = [];
+  const converted: AnthropicMessage[] = [];
+  const contextBlockRefs: Array<{ msgIndex: number; blockIndex: number }> = [];
+
+  const pushBlock = (role: "user" | "assistant", block: AnthropicContentBlock) => {
+    const last = converted.at(-1);
+    if (last && last.role === role) {
+      last.content.push(block);
+    } else {
+      converted.push({ role, content: [block] });
+    }
+    return { msgIndex: converted.length - 1, blockIndex: converted.at(-1)!.content.length - 1 };
+  };
+
+  for (const message of messages) {
+    const content = message.content ?? "";
+    if (message.role === "system") {
+      if (content) systemBlocks.push({ type: "text", text: content });
+      continue;
+    }
+    if (message.role === "assistant") {
+      let pushed = false;
+      if (content) {
+        pushBlock("assistant", { type: "text", text: content });
+        pushed = true;
+      }
+      for (const call of message.toolCalls ?? []) {
+        pushBlock("assistant", { type: "tool_use", id: call.id, name: call.name, input: call.arguments });
+        pushed = true;
+      }
+      if (!pushed) pushBlock("assistant", { type: "text", text: " " });
+      continue;
+    }
+    if (message.role === "tool") {
+      pushBlock("user", { type: "tool_result", tool_use_id: message.toolCallId ?? "", content });
+      continue;
+    }
+    const ref = pushBlock("user", { type: "text", text: content || " " });
+    if (content.startsWith("<runtime_context>\n")) contextBlockRefs.push(ref);
+  }
+
+  if (cacheEnabled) {
+    if (systemBlocks.length > 0) {
+      systemBlocks.at(-1)!.cache_control = { type: "ephemeral" };
+    }
+    const flatBlocks = converted.flatMap((msg, msgIndex) =>
+      msg.content.map((block, blockIndex) => ({ msgIndex, blockIndex, block })),
+    );
+    const markBefore = (target: { msgIndex: number; blockIndex: number }) => {
+      const idx = flatBlocks.findIndex(item => item.msgIndex === target.msgIndex && item.blockIndex === target.blockIndex);
+      if (idx > 0) flatBlocks[idx - 1]!.block.cache_control = { type: "ephemeral" };
+    };
+    const tail = contextBlockRefs.at(-1);
+    const prev = contextBlockRefs.length >= 2 ? contextBlockRefs.at(-2) : undefined;
+    if (tail) markBefore(tail);
+    if (prev) markBefore(prev);
+  }
+
+  const anthropicTools = tools?.length
+    ? tools.map((tool, index, arr) => ({
+      name: tool.name,
+      description: tool.description,
+      input_schema: tool.parameters,
+      ...(cacheEnabled && index === arr.length - 1 ? { cache_control: { type: "ephemeral" as const } } : {}),
+    }))
+    : undefined;
+
+  return {
+    ...(systemBlocks.length > 0 ? { system: systemBlocks } : {}),
+    messages: converted,
+    ...(anthropicTools ? { tools: anthropicTools } : {}),
+  };
+}
+
+function parseAnthropicResponse(value: unknown): ModelResponse {
+  if (!isRecord(value)) throw new Error("Invalid provider response");
+  if (!Array.isArray(value.content)) throw new Error("Anthropic response is missing content");
+  const blocks = records(value.content);
+  const textParts = blocks
+    .filter(block => block.type === "text" && typeof block.text === "string")
+    .map(block => block.text as string);
+  const text = textParts.length ? textParts.join("") : undefined;
+  const toolCalls: ToolCall[] = blocks
+    .filter(block => block.type === "tool_use")
+    .map(block => {
+      if (typeof block.id !== "string" || typeof block.name !== "string") {
+        throw new Error("Invalid Anthropic tool_use identity");
+      }
+      if (isRecord(block.input)) return { id: block.id, name: block.name, arguments: block.input };
+      return { id: block.id, name: block.name, arguments: {}, argumentsError: "Expected a JSON object" };
+    });
+
+  let usage: ModelResponse["usage"];
+  if (isRecord(value.usage)) {
+    const rawInput = tokenCount(value.usage.input_tokens);
+    const outputTokens = tokenCount(value.usage.output_tokens);
+    if (rawInput !== undefined && outputTokens !== undefined) {
+      const cacheReadTokens = tokenCount(value.usage.cache_read_input_tokens);
+      const cacheWriteTokens = tokenCount(value.usage.cache_creation_input_tokens);
+      const outDetails = value.usage.output_tokens_details;
+      const reasoningTokens = tokenCount(isRecord(outDetails) ? outDetails.thinking_tokens : undefined);
+      usage = {
+        inputTokens: rawInput + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0),
+        outputTokens,
+        ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
+        ...(cacheWriteTokens === undefined ? {} : { cacheWriteTokens }),
+        ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
+      };
+    }
+  }
+
+  const tier = value.service_tier;
+  return {
+    text,
+    toolCalls,
+    usage,
+    executedModel: typeof value.model === "string" ? value.model : undefined,
+    serviceTier: tier === "auto" || tier === "default" || tier === "flex" || tier === "priority"
+      ? tier
+      : tier === "standard" ? "default" : undefined,
+  };
+}
+
 export function createBenchmarkProviderClient(options: OpenAiProviderClientOptions): ModelProviderClient {
   const endpoint = new URL(options.baseUrl);
-  const responses = (options.apiMode ?? (endpoint.hostname.toLowerCase() === "api.openai.com" ? "responses" : "chat_completions")) === "responses";
-  endpoint.pathname = endpoint.pathname.replace(/\/+$/, "") + (responses ? "/responses" : "/chat/completions");
+  const resolvedMode = options.apiMode
+    ?? (endpoint.hostname.toLowerCase() === "api.openai.com"
+      ? "responses"
+      : endpoint.hostname.toLowerCase() === "api.anthropic.com"
+        ? "anthropic_messages"
+        : "chat_completions");
+  const responses = resolvedMode === "responses";
+  const anthropic = resolvedMode === "anthropic_messages";
+  endpoint.pathname = endpoint.pathname.replace(/\/+$/, "")
+    + (responses ? "/responses" : anthropic ? "/messages" : "/chat/completions");
   const headers = new Headers({ "content-type": "application/json" });
-  if (options.apiKey) headers.set("authorization", `Bearer ${options.apiKey}`);
+  if (anthropic) {
+    if (options.apiKey) headers.set("x-api-key", options.apiKey);
+    headers.set("anthropic-version", "2023-06-01");
+  } else if (options.apiKey) {
+    headers.set("authorization", `Bearer ${options.apiKey}`);
+  }
   for (const [name, value] of Object.entries(options.extraHeaders ?? {})) headers.set(name, value);
   const fetchRequest = options.fetch ?? fetch;
   const unsupportedFlexModels = new Set<string>();
@@ -166,34 +318,45 @@ export function createBenchmarkProviderClient(options: OpenAiProviderClientOptio
       const requestedTier = responses ? request.serviceTier ?? options.serviceTier : undefined;
       const memoizedFallback = requestedTier === "flex" && unsupportedFlexModels.has(model);
       const serviceTier = memoizedFallback ? undefined : requestedTier;
-      const body = {
-        model,
-        temperature: request.temperature,
-        ...(responses ? {
-          input: responsesInput(request.messages, options.promptCacheKey === true),
-          store: false,
-          ...(request.tools?.length ? {
-            tools: request.tools.map(tool => ({ type: "function", ...tool, strict: false })),
-            tool_choice: "auto",
-          } : {}),
-          max_output_tokens: request.maxOutputTokens,
-          reasoning: effort === undefined ? undefined : { effort },
-          prompt_cache_key: options.promptCacheKey && request.sessionId
-            ? `${request.sessionId}:${model}:${reasoning?.enabled ? "thinking" : "plain"}` : undefined,
-        } : {
-          messages: chatMessages(request.messages, deepseek && reasoning?.enabled === true),
-          tools: request.tools?.map(tool => ({ type: "function", function: tool })),
-          [deepseek ? "max_tokens" : "max_completion_tokens"]: request.maxOutputTokens,
-          reasoning_effort: effort,
-          thinking: deepseek && reasoning
-            ? { type: reasoning.enabled ? "enabled" : "disabled" } : undefined,
-        }),
-      };
+      const body = anthropic
+        ? {
+          model,
+          max_tokens: request.maxOutputTokens ?? 1024,
+          ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
+          ...anthropicPayload(request.messages, request.tools, options.promptCacheKey === true),
+          ...(effort === undefined ? {} : { output_config: { effort } }),
+        }
+        : {
+          model,
+          temperature: request.temperature,
+          ...(responses ? {
+            input: responsesInput(request.messages, options.promptCacheKey === true),
+            store: false,
+            ...(request.tools?.length ? {
+              tools: request.tools.map(tool => ({ type: "function", ...tool, strict: false })),
+              tool_choice: "auto",
+            } : {}),
+            max_output_tokens: request.maxOutputTokens,
+            reasoning: effort === undefined ? undefined : { effort },
+            prompt_cache_key: options.promptCacheKey && request.sessionId
+              ? `${request.sessionId}:${model}:${reasoning?.enabled ? "thinking" : "plain"}` : undefined,
+          } : {
+            messages: chatMessages(request.messages, deepseek && reasoning?.enabled === true),
+            tools: request.tools?.map(tool => ({ type: "function", function: tool })),
+            [deepseek ? "max_tokens" : "max_completion_tokens"]: request.maxOutputTokens,
+            reasoning_effort: effort,
+            thinking: deepseek && reasoning
+              ? { type: reasoning.enabled ? "enabled" : "disabled" } : undefined,
+          }),
+        };
 
       const send = (tier?: ServiceTier) => {
         requestSignal.throwIfAborted();
         return fetchRequest(endpoint, {
-          method: "POST", headers, signal: requestSignal, body: JSON.stringify({ ...body, service_tier: tier }),
+          method: "POST",
+          headers,
+          signal: requestSignal,
+          body: JSON.stringify(anthropic ? body : { ...body, service_tier: tier }),
         });
       };
 
@@ -211,7 +374,8 @@ export function createBenchmarkProviderClient(options: OpenAiProviderClientOptio
         response = await send();
       }
       if (!response.ok) throw new Error(`${options.id} HTTP ${response.status}: ${await response.text()}`);
-      return { ...parseResponse(await response.json(), responses), flexFallbackFrom };
+      const json: unknown = await response.json();
+      return { ...(anthropic ? parseAnthropicResponse(json) : parseResponse(json, responses)), flexFallbackFrom };
     },
   };
 }

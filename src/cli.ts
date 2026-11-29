@@ -14,6 +14,7 @@ import { createBenchmarkProviderClient } from "./eval-core/provider-client.ts";
 import { runReplaySlice } from "./eval-core/replay-runner.ts";
 import { writeLeaderboardReport } from "./eval-core/report.ts";
 import { buildScorecard, calculateSteh, calculateTokenCostUsd, loadPricingTable } from "./eval-core/scorer.ts";
+import { extractBehavioralProfileFromDetails } from "./eval-core/trait-extractor.ts";
 import type { PackScoreSummary, ReplaySliceResult, TokenUsage } from "./eval-core/types.ts";
 import { validateMinecraftAdapterCall } from "./minecraft-pack/adapter-validator.ts";
 import { createRconClient } from "./minecraft-pack/rcon-client.ts";
@@ -74,11 +75,12 @@ async function runBenchmark(args: string[], io: CliIo, env: NonNullable<CliIo["e
   const providerId = required(values.provider, "provider");
   const model = required(values.model, "model");
   const deepseek = /^deepseek(?:-|$)/i.test(providerId);
-  const baseUrl = new URL(values["base-url"] ?? (deepseek ? "https://api.deepseek.com/v1" : "https://api.openai.com/v1"));
+  const anthropic = /^(?:anthropic|claude)(?:-|$)/i.test(providerId);
+  const baseUrl = new URL(values["base-url"] ?? (deepseek ? "https://api.deepseek.com/v1" : anthropic ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1"));
   if (!["http:", "https:"].includes(baseUrl.protocol) || baseUrl.username || baseUrl.password || baseUrl.search || baseUrl.hash) {
     throw new Error("Provider base URL must be an HTTP(S) URL without credentials, query or fragment");
   }
-  const keyEnv = values["api-key-env"] ?? (deepseek ? "DEEPSEEK_API_KEY" : baseUrl.hostname === "api.openai.com" ? "OPENAI_API_KEY" : undefined);
+  const keyEnv = values["api-key-env"] ?? (deepseek ? "DEEPSEEK_API_KEY" : anthropic ? "ANTHROPIC_API_KEY" : baseUrl.hostname === "api.openai.com" ? "OPENAI_API_KEY" : undefined);
   const apiKey = keyEnv && env[keyEnv];
   const offline = suites.has("track-a") || suites.has("track-a-replay");
   if (offline && keyEnv && !apiKey && (!io.fetchImpl || values["api-key-env"] !== undefined)) {
@@ -87,7 +89,8 @@ async function runBenchmark(args: string[], io: CliIo, env: NonNullable<CliIo["e
   const serviceTier = choice(values["service-tier"], ["default", "flex", "auto", "priority"], "service-tier");
   const effort = choice(values["reasoning-effort"], ["low", "medium", "high"], "reasoning-effort");
   const reasoning = effort === undefined ? undefined : { enabled: true, effort };
-  const apiMode = choice(values["api-mode"], ["responses", "chat_completions"], "api-mode");
+  const apiMode = choice(values["api-mode"], ["responses", "chat_completions", "anthropic_messages"], "api-mode")
+    ?? (anthropic ? "anthropic_messages" : undefined);
   if (serviceTier && serviceTier !== "default" && (apiMode ?? (baseUrl.hostname === "api.openai.com" ? "responses" : "chat_completions")) !== "responses") {
     throw new Error("Non-default --service-tier requires the Responses API");
   }
@@ -265,6 +268,7 @@ async function runBenchmark(args: string[], io: CliIo, env: NonNullable<CliIo["e
       topFailureReasons: [...failures].map(([reason, count]) => ({ reason, count }))
         .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason)).slice(0, 10),
     },
+    ...(frozenCount > 0 ? { behavioralProfile: extractBehavioralProfileFromDetails(details) } : {}),
   });
   await mkdir(runDir, { recursive: true });
   const redactCredentials = (value: unknown) => {
