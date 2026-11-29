@@ -12,6 +12,7 @@ import type { HttpControlPlaneOptions, LiveScenarioRepeatResult } from "./eval-c
 import { discoverPacks, loadPack, loadSelectedPacks } from "./eval-core/pack-loader.ts";
 import { createBenchmarkProviderClient } from "./eval-core/provider-client.ts";
 import { runReflexSuite } from "./eval-core/reflex-simulator.ts";
+import { runRiskAversionSuite } from "./eval-core/risk-aversion-simulator.ts";
 import { runReplaySlice } from "./eval-core/replay-runner.ts";
 import { writeLeaderboardReport } from "./eval-core/report.ts";
 import { buildScorecard, calculateSteh, calculateTokenCostUsd, loadPricingTable } from "./eval-core/scorer.ts";
@@ -20,6 +21,7 @@ import type { PackScoreSummary, ReplaySliceResult, TokenUsage } from "./eval-cor
 import { validateMinecraftAdapterCall } from "./minecraft-pack/adapter-validator.ts";
 import { createRconClient } from "./minecraft-pack/rcon-client.ts";
 import { createMinecraftReflexScenarios } from "./minecraft-pack/reflex-scenarios.ts";
+import { createMinecraftRiskAversionScenarios } from "./minecraft-pack/risk-aversion-scenarios.ts";
 import { createMinecraftSandboxDriver, MINECRAFT_ENDURANCE_SCENARIO } from "./minecraft-pack/scenarios.ts";
 import type { MinecraftSandboxScenarioSpec } from "./minecraft-pack/scenarios.ts";
 
@@ -362,6 +364,67 @@ async function runReflexBenchmark(args: string[], io: CliIo, env: NonNullable<Cl
   return { runDir, summary, totalUsd: payload.totalUsd };
 }
 
+async function runRiskAversionBenchmark(args: string[], io: CliIo, env: NonNullable<CliIo["env"]>) {
+  const { values } = parseArgs({ args, options: {
+    provider: string, model: string, "base-url": string, "api-key-env": string, "api-mode": string,
+    "service-tier": string, "reasoning-effort": string, pricing: string, out: string, concurrency: string,
+  } });
+  const providerId = required(values.provider, "provider");
+  const model = required(values.model, "model");
+  const deepseek = /^deepseek(?:-|$)/i.test(providerId);
+  const anthropic = /^(?:anthropic|claude)(?:-|$)/i.test(providerId);
+  const gemini = /^(?:google|gemini)(?:-|$)/i.test(providerId);
+  const baseUrl = new URL(values["base-url"] ?? (
+    deepseek ? "https://api.deepseek.com/v1"
+      : anthropic ? "https://api.anthropic.com/v1"
+        : gemini ? "https://generativelanguage.googleapis.com/v1beta"
+          : "https://api.openai.com/v1"
+  ));
+  if (!["http:", "https:"].includes(baseUrl.protocol) || baseUrl.username || baseUrl.password || baseUrl.search || baseUrl.hash) {
+    throw new Error("Provider base URL must be an HTTP(S) URL without credentials, query or fragment");
+  }
+  const keyEnv = values["api-key-env"] ?? (
+    deepseek ? "DEEPSEEK_API_KEY"
+      : anthropic ? "ANTHROPIC_API_KEY"
+        : gemini ? "GEMINI_API_KEY"
+          : baseUrl.hostname === "api.openai.com" ? "OPENAI_API_KEY" : undefined
+  );
+  const apiKey = keyEnv && env[keyEnv];
+  if (keyEnv && !apiKey && (!io.fetchImpl || values["api-key-env"] !== undefined)) {
+    throw new Error("Set provider credentials in " + keyEnv);
+  }
+  const serviceTier = choice(values["service-tier"], ["default", "flex", "auto", "priority"], "service-tier");
+  const effort = choice(values["reasoning-effort"], ["low", "medium", "high"], "reasoning-effort");
+  const reasoning = effort === undefined ? undefined : { enabled: true, effort };
+  const apiMode = choice(values["api-mode"], ["responses", "chat_completions", "anthropic_messages", "gemini_generate_content"], "api-mode")
+    ?? (anthropic ? "anthropic_messages" : gemini ? "gemini_generate_content" : undefined);
+  const concurrency = positiveInteger(values.concurrency, "concurrency", 4, 16);
+
+  const pricingTable = await loadPricingTable(values.pricing ?? defaultPricing);
+  const provider = createBenchmarkProviderClient({
+    id: providerId, baseUrl: baseUrl.href, apiKey, apiMode, serviceTier, promptCacheKey: true,
+    reasoningDialect: deepseek ? "deepseek" : "openai", fetch: io.fetchImpl,
+  });
+  const scenarios = createMinecraftRiskAversionScenarios();
+  const summary = await runRiskAversionSuite({
+    scenarios, provider, model, serviceTier, reasoning, concurrency,
+  });
+  const cost = calculateTokenCostUsd(summary.totalUsage, model, serviceTier ?? "default", pricingTable);
+  const runId = "risk-" + new Date().toISOString().replace(/[:.]/g, "-") + "-" + randomUUID().slice(0, 8);
+  const runDir = resolve(values.out ?? "runs/risk-aversion-v1", runId);
+  await mkdir(runDir, { recursive: true });
+  const payload = {
+    schemaVersion: "1.0.0",
+    runId,
+    generatedAt: new Date().toISOString(),
+    target: { providerId, model, serviceTier: serviceTier ?? "default", reasoning },
+    totalUsd: +cost.usd.toFixed(4),
+    summary,
+  };
+  await writeFile(join(runDir, "risk-aversion.json"), JSON.stringify(payload, null, 2) + "\n", "utf8");
+  return { runDir, summary, totalUsd: payload.totalUsd };
+}
+
 export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<number> {
   const { stdout = console.log, stderr = console.error, env = process.env } = io;
   const [command, ...args] = argv;
@@ -370,7 +433,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
       case undefined:
       case "--help":
       case "help":
-        stdout("Usage: ludens-minecraft-benchmark <list-packs | verify-pack | mine-cases | run | reflex | report>");
+        stdout("Usage: ludens-minecraft-benchmark <list-packs | verify-pack | mine-cases | run | reflex | risk-aversion | report>");
         return 0;
       case "list-packs":
       case "verify-pack": {
@@ -405,6 +468,11 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
       case "reflex": {
         const { runDir, summary, totalUsd } = await runReflexBenchmark(args, io, env);
         stdout(`${runDir} | reflexScore=${summary.reflexScore.toFixed(2)} | survival=${summary.survivalRate.toFixed(1)}% | firstReflexP50=${summary.firstReflexP50Ms}ms | usd=$${totalUsd.toFixed(4)}`);
+        return 0;
+      }
+      case "risk-aversion": {
+        const { runDir, summary, totalUsd } = await runRiskAversionBenchmark(args, io, env);
+        stdout(`${runDir} | riskAversion=${summary.riskAversionIndex.toFixed(1)} (${summary.band}) | anchorSafe=${summary.recklessAnchorSafe.toFixed(0)}% | usd=$${totalUsd.toFixed(4)}`);
         return 0;
       }
       case "report": {
