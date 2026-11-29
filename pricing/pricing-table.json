@@ -64,6 +64,9 @@
     "gemini-3.8-flash": {
       "standard": { "input": 0.75, "cacheRead": 0.075, "cacheWrite": 0.75, "output": 3.75 }
     },
+    "gemini-3.5-flash": {
+      "standard": { "input": 1.5, "cacheRead": 0.15, "cacheWrite": 1.5, "output": 9.0 }
+    },
     "gemini-3.1-pro-preview": {
       "standard": { "input": 2.0, "cacheRead": 0.2, "cacheWrite": 2.0, "output": 12.0 }
     }
