@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { runReflexScenario, runReflexSuite, scoreReflexEpisode } from "../../src/eval-core/reflex-simulator.ts";
 import type { ModelProviderClient, ModelResponse } from "../../src/eval-core/types.ts";
-import { createMinecraftReflexScenarios } from "../../src/minecraft-pack/reflex-scenarios.ts";
+import { validateMinecraftAdapterCall } from "../../src/minecraft-pack/adapter-validator.ts";
+import { createMinecraftReflexScenarios, MINECRAFT_REFLEX_TOOLS } from "../../src/minecraft-pack/reflex-scenarios.ts";
 
 function createScriptedClockProvider(
   steps: readonly { readonly delayMs: number; readonly response: ModelResponse }[],
@@ -245,4 +246,18 @@ test("Equip, shield block against skeleton arrows, eat heal, provider error, and
   assert.equal(errEp.invalidCallCount, 2);
   assert.equal(errEp.firstReflexLatencyMs, null);
   assert.equal(errEp.score.threatResolution, 0);
+
+  // Regression: skill__sequence tool schema must declare required step `id` matching validateMinecraftAdapterCall
+  const seqTool = MINECRAFT_REFLEX_TOOLS.find(t => t.name === "skill__sequence");
+  const props = seqTool?.parameters.properties as { steps?: { items?: { required?: readonly string[] } } } | undefined;
+  assert.ok(props?.steps?.items?.required?.includes("id"), "skill__sequence steps schema must require 'id'");
+  const validSeq = validateMinecraftAdapterCall("skill__sequence", {
+    steps: [{ id: "step_1", skill: "combat.retreat", inputs: { distance: 8 } }],
+    thought: "Retreat from immediate blast radius.",
+  });
+  assert.equal(validSeq.ok, true);
+  const missingIdSeq = validateMinecraftAdapterCall("skill__sequence", {
+    steps: [{ skill: "combat.retreat", inputs: { distance: 8 } }],
+  });
+  assert.equal(missingIdSeq.ok, false);
 });

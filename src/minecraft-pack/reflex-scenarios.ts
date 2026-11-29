@@ -42,11 +42,11 @@ export const MINECRAFT_REFLEX_TOOLS: readonly ToolDefinition[] = [
             type: "object",
             additionalProperties: false,
             properties: {
-              id: { type: "string" },
+              id: { type: "string", description: "Required unique step identifier (e.g. step_1, step_2)." },
               skill: { type: "string" },
               inputs: { type: "object" },
             },
-            required: ["skill", "inputs"],
+            required: ["id", "skill", "inputs"],
           },
         },
         thought: { type: "string", description: "One brief sentence describing immediate intent." },
