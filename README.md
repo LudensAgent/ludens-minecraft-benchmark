@@ -8,6 +8,8 @@
   <img src="https://img.shields.io/badge/packs-2%20verified-62B47A.svg" alt="2 Verified Packs">
 </p>
 
+English | [简体中文](README_ZH.md)
+
 A standalone, zero-runtime-dependency TypeScript benchmark suite for evaluating LLMs running inside the **Ludens** autonomous Minecraft agent framework. It measures frozen decision quality, multi-step tool sequencing, error recovery, prompt-cache economics, latency, conservatism vs. lethal-hazard calibration, and controlled live Minecraft execution—entirely in its own repository with no changes to Ludens core.
 
 The benchmark is built around **pluggable, SHA-256-verified benchmark packs** (`BenchmarkPack`) and a lightweight, game-agnostic evaluation core (`src/eval-core/`). Models choose their own goals, methods, and risk trade-offs; checkers evaluate contracts, observable evidence, and bounded progress without scripting gameplay walkthroughs.
