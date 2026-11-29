@@ -4,7 +4,7 @@ export interface OpenAiProviderClientOptions {
   id: string;
   baseUrl: string;
   apiKey?: string;
-  apiMode?: "responses" | "chat_completions" | "anthropic_messages";
+  apiMode?: "responses" | "chat_completions" | "anthropic_messages" | "gemini_generate_content";
   promptCacheKey?: boolean;
   serviceTier?: ServiceTier;
   reasoningDialect?: "openai" | "deepseek";
@@ -284,22 +284,197 @@ function parseAnthropicResponse(value: unknown): ModelResponse {
   };
 }
 
+type GeminiPart =
+  | { text: string }
+  | { functionCall: { name: string; args: Record<string, unknown> }; thoughtSignature: string }
+  | { functionResponse: { name: string; response: Record<string, unknown> } };
+
+type GeminiContent = {
+  role: "user" | "model";
+  parts: GeminiPart[];
+};
+
+const GEMINI_SYNTHETIC_THOUGHT_SIGNATURE = "skip_thought_signature_validator";
+const SIMPLE_ALT_PATTERN = /^\^\(([A-Za-z0-9_]+(?:\|[A-Za-z0-9_]+)*)\)\$$/;
+
+function sanitizeGeminiSchema(schema: unknown): unknown {
+  if (Array.isArray(schema)) return schema.map(sanitizeGeminiSchema);
+  if (!isRecord(schema)) return schema;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (key === "patternProperties") continue;
+    out[key] = sanitizeGeminiSchema(value);
+  }
+  if (isRecord(schema.patternProperties)) {
+    const props = isRecord(out.properties) ? { ...out.properties } : {};
+    const remaining: Record<string, unknown> = {};
+    for (const [pattern, sub] of Object.entries(schema.patternProperties)) {
+      const match = SIMPLE_ALT_PATTERN.exec(pattern);
+      if (match) {
+        const sanitizedSub = sanitizeGeminiSchema(sub);
+        for (const name of match[1]!.split("|")) {
+          if (!Object.hasOwn(props, name)) props[name] = sanitizedSub;
+        }
+      } else {
+        remaining[pattern] = sanitizeGeminiSchema(sub);
+      }
+    }
+    if (Object.keys(props).length > 0) out.properties = props;
+    if (Object.keys(remaining).length > 0) out.patternProperties = remaining;
+  }
+  return out;
+}
+
+function geminiPayload(
+  messages: readonly MindMessage[],
+  tools: readonly { name: string; description: string; parameters: Record<string, unknown> }[] | undefined,
+) {
+  const systemParts: Array<{ text: string }> = [];
+  const contents: GeminiContent[] = [];
+  const toolNameById = new Map<string, string>();
+  let lastKind: "model" | "user-tool" | "user-text" | undefined;
+
+  const pushPart = (role: "user" | "model", kind: "model" | "user-tool" | "user-text", part: GeminiPart) => {
+    const last = contents.at(-1);
+    if (last && last.role === role && lastKind === kind) {
+      last.parts.push(part);
+    } else {
+      contents.push({ role, parts: [part] });
+      lastKind = kind;
+    }
+  };
+
+  for (const message of messages) {
+    const content = message.content ?? "";
+    if (message.role === "system") {
+      if (content) systemParts.push({ text: content });
+      continue;
+    }
+    if (message.role === "assistant") {
+      let pushed = false;
+      if (content) {
+        pushPart("model", "model", { text: content });
+        pushed = true;
+      }
+      for (const call of message.toolCalls ?? []) {
+        toolNameById.set(call.id, call.name);
+        pushPart("model", "model", {
+          functionCall: { name: call.name, args: call.arguments },
+          thoughtSignature: GEMINI_SYNTHETIC_THOUGHT_SIGNATURE,
+        });
+        pushed = true;
+      }
+      if (!pushed) pushPart("model", "model", { text: " " });
+      continue;
+    }
+    if (message.role === "tool") {
+      const callId = message.toolCallId ?? "";
+      const name = toolNameById.get(callId) ?? "tool";
+      pushPart("user", "user-tool", {
+        functionResponse: {
+          name,
+          response: { result: content },
+        },
+      });
+      continue;
+    }
+    pushPart("user", "user-text", { text: content || " " });
+  }
+  if (contents[0]?.role === "model") {
+    contents.unshift({ role: "user", parts: [{ text: "Session resumed." }] });
+  }
+
+  return {
+    ...(systemParts.length > 0 ? { systemInstruction: { parts: systemParts } } : {}),
+    contents,
+    ...(tools?.length ? {
+      tools: [{
+        functionDeclarations: tools.map(tool => ({
+          name: tool.name,
+          description: tool.description,
+          parametersJsonSchema: sanitizeGeminiSchema(tool.parameters),
+        })),
+      }],
+    } : {}),
+  };
+}
+
+function parseGeminiResponse(value: unknown): ModelResponse {
+  if (!isRecord(value)) throw new Error("Invalid provider response");
+  if (!Array.isArray(value.candidates) || value.candidates.length === 0) {
+    throw new Error("Gemini response is missing candidates");
+  }
+  const candidate = records(value.candidates)[0];
+  const content = candidate && isRecord(candidate.content) ? candidate.content : undefined;
+  const parts = content ? records(content.parts) : [];
+  const textParts = parts
+    .filter(part => part.thought !== true && typeof part.text === "string")
+    .map(part => part.text as string);
+  const text = textParts.length ? textParts.join("") : undefined;
+  const toolCalls: ToolCall[] = [];
+  for (const [index, part] of parts.entries()) {
+    if (!isRecord(part.functionCall)) continue;
+    const fc = part.functionCall;
+    if (typeof fc.name !== "string") throw new Error("Invalid Gemini functionCall identity");
+    const id = typeof fc.id === "string" && fc.id ? fc.id : `gemini_call_${index}`;
+    if (fc.args === undefined) {
+      toolCalls.push({ id, name: fc.name, arguments: {} });
+    } else if (isRecord(fc.args)) {
+      toolCalls.push({ id, name: fc.name, arguments: fc.args });
+    } else {
+      toolCalls.push({ id, name: fc.name, arguments: {}, argumentsError: "Expected a JSON object" });
+    }
+  }
+
+  let usage: ModelResponse["usage"];
+  if (isRecord(value.usageMetadata)) {
+    const inputTokens = tokenCount(value.usageMetadata.promptTokenCount);
+    const candidatesTokens = tokenCount(value.usageMetadata.candidatesTokenCount) ?? 0;
+    const reasoningTokens = tokenCount(value.usageMetadata.thoughtsTokenCount);
+    if (inputTokens !== undefined && (value.usageMetadata.candidatesTokenCount !== undefined || reasoningTokens !== undefined)) {
+      const cacheReadTokens = tokenCount(value.usageMetadata.cachedContentTokenCount);
+      usage = {
+        inputTokens,
+        outputTokens: candidatesTokens + (reasoningTokens ?? 0),
+        ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
+        ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
+      };
+    }
+  }
+
+  return {
+    text,
+    toolCalls,
+    usage,
+    executedModel: typeof value.modelVersion === "string" ? value.modelVersion : undefined,
+  };
+}
+
 export function createBenchmarkProviderClient(options: OpenAiProviderClientOptions): ModelProviderClient {
-  const endpoint = new URL(options.baseUrl);
+  const baseEndpoint = new URL(options.baseUrl);
+  const host = baseEndpoint.hostname.toLowerCase();
   const resolvedMode = options.apiMode
-    ?? (endpoint.hostname.toLowerCase() === "api.openai.com"
+    ?? (host === "api.openai.com"
       ? "responses"
-      : endpoint.hostname.toLowerCase() === "api.anthropic.com"
+      : host === "api.anthropic.com"
         ? "anthropic_messages"
-        : "chat_completions");
+        : host === "generativelanguage.googleapis.com" || host === "aiplatform.googleapis.com" || host.endsWith("-aiplatform.googleapis.com") || host.endsWith(".rep.googleapis.com")
+          ? "gemini_generate_content"
+          : "chat_completions");
   const responses = resolvedMode === "responses";
   const anthropic = resolvedMode === "anthropic_messages";
-  endpoint.pathname = endpoint.pathname.replace(/\/+$/, "")
-    + (responses ? "/responses" : anthropic ? "/messages" : "/chat/completions");
+  const gemini = resolvedMode === "gemini_generate_content";
+  const basePath = baseEndpoint.pathname.replace(/\/+$/, "");
+  const endpoint = new URL(baseEndpoint.href);
+  if (!gemini) {
+    endpoint.pathname = basePath + (responses ? "/responses" : anthropic ? "/messages" : "/chat/completions");
+  }
   const headers = new Headers({ "content-type": "application/json" });
   if (anthropic) {
     if (options.apiKey) headers.set("x-api-key", options.apiKey);
     headers.set("anthropic-version", "2023-06-01");
+  } else if (gemini) {
+    if (options.apiKey) headers.set("x-goog-api-key", options.apiKey);
   } else if (options.apiKey) {
     headers.set("authorization", `Bearer ${options.apiKey}`);
   }
@@ -318,6 +493,19 @@ export function createBenchmarkProviderClient(options: OpenAiProviderClientOptio
       const requestedTier = responses ? request.serviceTier ?? options.serviceTier : undefined;
       const memoizedFallback = requestedTier === "flex" && unsupportedFlexModels.has(model);
       const serviceTier = memoizedFallback ? undefined : requestedTier;
+      const requestEndpoint = gemini
+        ? (() => {
+          const url = new URL(baseEndpoint.href);
+          url.pathname = `${basePath}/models/${encodeURIComponent(model)}:generateContent`;
+          return url;
+        })()
+        : endpoint;
+      const geminiGenConfig: Record<string, unknown> = {};
+      if (gemini) {
+        if (request.temperature !== undefined) geminiGenConfig.temperature = request.temperature;
+        if (request.maxOutputTokens !== undefined) geminiGenConfig.maxOutputTokens = request.maxOutputTokens;
+        if (effort !== undefined) geminiGenConfig.thinkingConfig = { thinkingLevel: effort.toUpperCase() };
+      }
       const body = anthropic
         ? {
           model,
@@ -326,37 +514,42 @@ export function createBenchmarkProviderClient(options: OpenAiProviderClientOptio
           ...anthropicPayload(request.messages, request.tools, options.promptCacheKey === true),
           ...(effort === undefined ? {} : { output_config: { effort } }),
         }
-        : {
-          model,
-          temperature: request.temperature,
-          ...(responses ? {
-            input: responsesInput(request.messages, options.promptCacheKey === true),
-            store: false,
-            ...(request.tools?.length ? {
-              tools: request.tools.map(tool => ({ type: "function", ...tool, strict: false })),
-              tool_choice: "auto",
-            } : {}),
-            max_output_tokens: request.maxOutputTokens,
-            reasoning: effort === undefined ? undefined : { effort },
-            prompt_cache_key: options.promptCacheKey && request.sessionId
-              ? `${request.sessionId}:${model}:${reasoning?.enabled ? "thinking" : "plain"}` : undefined,
-          } : {
-            messages: chatMessages(request.messages, deepseek && reasoning?.enabled === true),
-            tools: request.tools?.map(tool => ({ type: "function", function: tool })),
-            [deepseek ? "max_tokens" : "max_completion_tokens"]: request.maxOutputTokens,
-            reasoning_effort: effort,
-            thinking: deepseek && reasoning
-              ? { type: reasoning.enabled ? "enabled" : "disabled" } : undefined,
-          }),
-        };
+        : gemini
+          ? {
+            ...geminiPayload(request.messages, request.tools),
+            ...(Object.keys(geminiGenConfig).length > 0 ? { generationConfig: geminiGenConfig } : {}),
+          }
+          : {
+            model,
+            temperature: request.temperature,
+            ...(responses ? {
+              input: responsesInput(request.messages, options.promptCacheKey === true),
+              store: false,
+              ...(request.tools?.length ? {
+                tools: request.tools.map(tool => ({ type: "function", ...tool, strict: false })),
+                tool_choice: "auto",
+              } : {}),
+              max_output_tokens: request.maxOutputTokens,
+              reasoning: effort === undefined ? undefined : { effort },
+              prompt_cache_key: options.promptCacheKey && request.sessionId
+                ? `${request.sessionId}:${model}:${reasoning?.enabled ? "thinking" : "plain"}` : undefined,
+            } : {
+              messages: chatMessages(request.messages, deepseek && reasoning?.enabled === true),
+              tools: request.tools?.map(tool => ({ type: "function", function: tool })),
+              [deepseek ? "max_tokens" : "max_completion_tokens"]: request.maxOutputTokens,
+              reasoning_effort: effort,
+              thinking: deepseek && reasoning
+                ? { type: reasoning.enabled ? "enabled" : "disabled" } : undefined,
+            }),
+          };
 
       const send = (tier?: ServiceTier) => {
         requestSignal.throwIfAborted();
-        return fetchRequest(endpoint, {
+        return fetchRequest(requestEndpoint, {
           method: "POST",
           headers,
           signal: requestSignal,
-          body: JSON.stringify(anthropic ? body : { ...body, service_tier: tier }),
+          body: JSON.stringify(anthropic || gemini ? body : { ...body, service_tier: tier }),
         });
       };
 
@@ -375,7 +568,12 @@ export function createBenchmarkProviderClient(options: OpenAiProviderClientOptio
       }
       if (!response.ok) throw new Error(`${options.id} HTTP ${response.status}: ${await response.text()}`);
       const json: unknown = await response.json();
-      return { ...(anthropic ? parseAnthropicResponse(json) : parseResponse(json, responses)), flexFallbackFrom };
+      const parsed = anthropic
+        ? parseAnthropicResponse(json)
+        : gemini
+          ? parseGeminiResponse(json)
+          : parseResponse(json, responses);
+      return { ...parsed, flexFallbackFrom };
     },
   };
 }

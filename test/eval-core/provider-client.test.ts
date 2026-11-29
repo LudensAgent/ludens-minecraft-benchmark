@@ -252,6 +252,7 @@ test("malformed provider envelopes reject instead of scoring as empty successful
     ["responses", {}, /missing output/],
     ["chat_completions", { choices: [] }, /missing a choice message/],
     ["anthropic_messages", {}, /missing content/],
+    ["gemini_generate_content", {}, /missing candidates/],
   ] as const) {
     const provider = createBenchmarkProviderClient({
       id: "provider", baseUrl: "https://example.test/v1", apiMode,
@@ -333,4 +334,108 @@ test("Anthropic Messages API merges tool/user turns, caps cache breakpoints, and
   assert.equal(msgs[2]!.content[0]?.type, "tool_result");
   assert.deepEqual(msgs[2]!.content[0]?.cache_control, { type: "ephemeral" });
   assert.equal(msgs[2]!.content[1]?.type, "text");
+});
+
+test("Gemini generateContent maps tools, synthetic thoughtSignature, thinkingLevel, and sums output+thinking tokens", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const provider = createBenchmarkProviderClient({
+    id: "google",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    apiKey: "google-test-key",
+    defaultReasoning: { enabled: true, effort: "low" },
+    fetch: async (url, options) => {
+      assert.equal(String(url), "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent");
+      const headers = new Headers(options?.headers);
+      assert.equal(headers.get("x-goog-api-key"), "google-test-key");
+      assert.equal(headers.get("authorization"), null);
+      bodies.push(JSON.parse(String(options?.body)));
+      return Response.json({
+        modelVersion: "gemini-4-carbon-001",
+        candidates: [{
+          content: {
+            role: "model",
+            parts: [
+              { thought: true, text: "internal reasoning should be skipped" },
+              { text: "mining now" },
+              { functionCall: { id: "g_call_1", name: "skill__execute", args: { skill: "block.mine" } } },
+            ],
+          },
+        }],
+        usageMetadata: {
+          promptTokenCount: 10000,
+          cachedContentTokenCount: 8500,
+          candidatesTokenCount: 40,
+          thoughtsTokenCount: 25,
+        },
+      });
+    },
+  });
+
+  const result = await provider.generate({
+    model: "gemini-4-carbon",
+    maxOutputTokens: 512,
+    temperature: 0.2,
+    tools: [
+      {
+        name: "skill__execute",
+        description: "Execute skill",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          patternProperties: { "^(x|y|z)$": { type: "integer" } },
+          properties: { expect: { type: "string" } },
+          required: ["x", "y", "z", "expect"],
+        },
+      },
+    ],
+    messages: [
+      { role: "system", content: "System instructions" },
+      { role: "user", content: "<runtime_context>\nturn 1" },
+      { role: "assistant", content: null, toolCalls: [{ id: "prev_1", name: "skill__execute", arguments: { skill: "move" } }] },
+      { role: "tool", toolCallId: "prev_1", content: "{\"ok\":true}" },
+      { role: "user", content: "<runtime_context>\nturn 2" },
+    ],
+  });
+
+  assert.equal(result.text, "mining now");
+  assert.equal(result.executedModel, "gemini-4-carbon-001");
+  assert.deepEqual(result.toolCalls, [{ id: "g_call_1", name: "skill__execute", arguments: { skill: "block.mine" } }]);
+  assert.deepEqual(result.usage, {
+    inputTokens: 10000,
+    outputTokens: 65,
+    cacheReadTokens: 8500,
+    reasoningTokens: 25,
+  });
+
+  const body = bodies[0]!;
+  assert.deepEqual(body.systemInstruction, { parts: [{ text: "System instructions" }] });
+  assert.deepEqual(body.generationConfig, {
+    temperature: 0.2,
+    maxOutputTokens: 512,
+    thinkingConfig: { thinkingLevel: "LOW" },
+  });
+  assert.deepEqual(body.tools, [{
+    functionDeclarations: [{
+      name: "skill__execute",
+      description: "Execute skill",
+      parametersJsonSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          expect: { type: "string" },
+          x: { type: "integer" },
+          y: { type: "integer" },
+          z: { type: "integer" },
+        },
+        required: ["x", "y", "z", "expect"],
+      },
+    }],
+  }]);
+  const contents = body.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+  assert.deepEqual(contents.map(c => c.role), ["user", "model", "user", "user"]);
+  assert.equal(contents[1]!.parts[0]?.thoughtSignature, "skip_thought_signature_validator");
+  assert.deepEqual(contents[2]!.parts[0], {
+    functionResponse: { name: "skill__execute", response: { result: "{\"ok\":true}" } },
+  });
+  assert.deepEqual(contents[3]!.parts[0], { text: "<runtime_context>\nturn 2" });
 });

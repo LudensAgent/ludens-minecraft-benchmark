@@ -48,6 +48,24 @@
     },
     "claude-haiku-5-5": {
       "standard": { "input": 0.1, "cacheRead": 0.01, "cacheWrite": 0.125, "output": 0.5 }
+    },
+    "gemini-4-carbon": {
+      "standard": { "input": 2.0, "cacheRead": 0.1, "cacheWrite": 2.0, "output": 10.0 }
+    },
+    "gemini-4-argon": {
+      "standard": { "input": 2.0, "cacheRead": 0.1, "cacheWrite": 2.0, "output": 10.0 }
+    },
+    "gemini-4-neon": {
+      "standard": { "input": 3.0, "cacheRead": 0.15, "cacheWrite": 3.0, "output": 15.0 }
+    },
+    "gemini-4-hydrogen": {
+      "standard": { "input": 1.5, "cacheRead": 0.075, "cacheWrite": 1.5, "output": 7.5 }
+    },
+    "gemini-3.8-flash": {
+      "standard": { "input": 0.75, "cacheRead": 0.075, "cacheWrite": 0.75, "output": 3.75 }
+    },
+    "gemini-3.1-pro-preview": {
+      "standard": { "input": 2.0, "cacheRead": 0.2, "cacheWrite": 2.0, "output": 12.0 }
     }
   }
 }
