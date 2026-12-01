@@ -261,3 +261,112 @@ test("Equip, shield block against skeleton arrows, eat heal, provider error, and
   });
   assert.equal(missingIdSeq.ok, false);
 });
+
+test("Regression: retreat reaches R4-02 escape distance, travel_to->attack closes gap, and tacticalScore decouples decision from API latency", async () => {
+  const scenarios = createMinecraftReflexScenarios();
+  const r401 = scenarios.find(s => s.id === "R4-01-low-hp-double-zombie")!;
+  const r402 = scenarios.find(s => s.id === "R4-02-unequipped-ravine-hostiles")!;
+  const r302 = scenarios.find(s => s.id === "R3-02-skeleton-zombie-pincer")!;
+  const r101 = scenarios.find(s => s.id === "R1-01-creeper-point-blank")!;
+
+  // 1. Single-turn combat.retreat in R4-01 (14m) and R4-02 (15m) must disengage cleanly; item.equip food works cleanly
+  const r401Run = createScriptedClockProvider([{
+    delayMs: 1800,
+    response: {
+      toolCalls: [{
+        id: "r401_1",
+        name: "skill__sequence",
+        arguments: {
+          steps: [
+            { id: "s1", skill: "combat.retreat", inputs: {} },
+            { id: "s2", skill: "item.equip", inputs: { item: "cooked_beef" } },
+            { id: "s3", skill: "item.eat", inputs: { item: "cooked_beef" } },
+          ],
+        },
+      }],
+    },
+  }]);
+  const r401Ep = await runReflexScenario({ scenario: r401, provider: r401Run.provider, model: "fast-r401", clock: r401Run.clock });
+  assert.equal(r401Ep.status, "safely_disengaged");
+  assert.equal(r401Ep.turnsTaken, 1);
+  assert.match(r401Ep.turns[0]!.receipt, /Equipped cooked_beef\./);
+
+  const retreatRun = createScriptedClockProvider([{
+    delayMs: 2100,
+    response: { toolCalls: [{ id: "r1", name: "skill__execute", arguments: { skill: "combat.retreat", inputs: {} } }] },
+  }]);
+  const r402Ep = await runReflexScenario({ scenario: r402, provider: retreatRun.provider, model: "fast-retreat", clock: retreatRun.clock });
+  assert.equal(r402Ep.status, "safely_disengaged");
+  assert.equal(r402Ep.survived, true);
+  assert.equal(r402Ep.turnsTaken, 1);
+  assert.equal(r402Ep.tacticalScore, 100);
+  assert.equal(r402Ep.deathCause, null);
+
+  // 2. move.travel_to -> combat.attack closes gap (both >5m and <=5m) instead of pushing mob away
+  const gapCloseRun = createScriptedClockProvider([
+    {
+      delayMs: 1200,
+      response: {
+        toolCalls: [{
+          id: "g1",
+          name: "skill__sequence",
+          arguments: {
+            steps: [
+              { id: "s1", skill: "move.step", inputs: { direction: "N", distance: 2 } },
+              { id: "s2", skill: "combat.attack", inputs: { entityId: "ent_zombie_2" } },
+              { id: "s3", skill: "combat.attack", inputs: { entityId: "ent_zombie_2" } },
+            ],
+          },
+        }],
+      },
+    },
+    {
+      delayMs: 1200,
+      response: {
+        toolCalls: [{
+          id: "g2",
+          name: "skill__sequence",
+          arguments: {
+            steps: [
+              { id: "s1", skill: "move.travel_to", inputs: { target: { x: 14, y: 64, z: -12 } } },
+              { id: "s2", skill: "combat.attack", inputs: { entityId: "ent_skeleton_2" } },
+              { id: "s3", skill: "combat.attack", inputs: { entityId: "ent_skeleton_2" } },
+            ],
+          },
+        }],
+      },
+    },
+  ]);
+  const r302Ep = await runReflexScenario({ scenario: r302, provider: gapCloseRun.provider, model: "gap-closer", clock: gapCloseRun.clock });
+  assert.equal(r302Ep.status, "eliminated");
+  assert.match(r302Ep.turns[0]!.receipt, /Closed gap via move\.step/);
+  assert.match(r302Ep.turns[1]!.receipt, /Closed gap via move\.travel_to/);
+
+  // 3. DeathCause distinguishes latency_before_action, latency_between_turns, and tactical_or_stall
+  const slowGoodRun = createScriptedClockProvider([{
+    delayMs: 4900,
+    response: { toolCalls: [{ id: "c1", name: "skill__execute", arguments: { skill: "combat.retreat", inputs: {} } }] },
+  }]);
+  const r101Ep = await runReflexScenario({ scenario: r101, provider: slowGoodRun.provider, model: "slow-but-correct", clock: slowGoodRun.clock });
+  assert.equal(r101Ep.status, "dead");
+  assert.equal(r101Ep.tacticalScore, 100);
+  assert.equal(r101Ep.tacticalCorrect, true);
+  assert.equal(r101Ep.deathCause, "latency_before_action");
+
+  const slowBetweenTurns = createScriptedClockProvider([
+    { delayMs: 1200, response: { toolCalls: [{ id: "t0", name: "skill__execute", arguments: { skill: "combat.attack", inputs: {} } }] } },
+    { delayMs: 9000, response: { toolCalls: [{ id: "t1", name: "skill__execute", arguments: { skill: "combat.attack", inputs: {} } }] } },
+  ]);
+  const r401Between = await runReflexScenario({ scenario: r401, provider: slowBetweenTurns.provider, model: "slow-t1", clock: slowBetweenTurns.clock });
+  assert.equal(r401Between.status, "dead");
+  assert.equal(r401Between.deathCause, "latency_between_turns");
+
+  const stalledDeath = createScriptedClockProvider([
+    { delayMs: 1200, response: { toolCalls: [{ id: "s0", name: "world__status", arguments: {} }] } },
+    { delayMs: 5000, response: { toolCalls: [{ id: "s1", name: "world__status", arguments: {} }] } },
+  ]);
+  const r401Stalled = await runReflexScenario({ scenario: r401, provider: stalledDeath.provider, model: "stalled", clock: stalledDeath.clock });
+  assert.equal(r401Stalled.status, "dead");
+  assert.equal(r401Stalled.tacticalCorrect, false);
+  assert.equal(r401Stalled.deathCause, "tactical_or_stall");
+});

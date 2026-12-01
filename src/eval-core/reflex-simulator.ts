@@ -13,6 +13,7 @@ export type ReflexCategory = "R1" | "R2" | "R3" | "R4" | "R5";
 export type ReflexMobKind = "creeper" | "zombie" | "skeleton" | "spider";
 export type ReflexHazardKind = "lava_foot" | "drowning";
 export type ReflexOutcomeStatus = "eliminated" | "safely_disengaged" | "fortified" | "hazard_cleared" | "timeout" | "dead";
+export type ReflexDeathCause = "latency_before_action" | "latency_between_turns" | "provider_error" | "tactical_or_stall" | null;
 
 export interface ReflexMobSpec {
   readonly id: string;
@@ -118,6 +119,10 @@ export interface ReflexEpisodeResult {
   readonly turnsTaken: number;
   readonly invalidCallCount: number;
   readonly stallTurnCount: number;
+  readonly tacticalScore: number;
+  readonly tacticalCorrect: boolean;
+  readonly deathCause: ReflexDeathCause;
+  readonly deathReason: string | null;
   readonly score: ReflexEpisodeScore;
   readonly turns: readonly ReflexTurnTrace[];
 }
@@ -125,6 +130,8 @@ export interface ReflexEpisodeResult {
 export interface ReflexSuiteSummary {
   readonly schemaVersion: "1.0.0";
   readonly reflexScore: number;
+  readonly tacticalScore: number;
+  readonly tacticalAccuracy: number;
   readonly survivalRate: number;
   readonly resolutionRate: number;
   readonly firstReflexP50Ms: number;
@@ -411,14 +418,20 @@ function extractActionSteps(
   };
 }
 
-function applySteps(state: MutableSimState, steps: readonly ActionStep[]): { receipt: string; tookReflexAction: boolean } {
+function applySteps(
+  state: MutableSimState,
+  steps: readonly ActionStep[],
+  safeEscapeDistanceM: number,
+): { receipt: string; tookReflexAction: boolean } {
   const logs: string[] = [];
   let tookReflexAction = false;
   // Shield drops at start of a new player offensive/move turn unless raised again this turn
   state.shieldRaised = false;
 
-  for (const { skill, inputs } of steps) {
-    if (state.hp <= 0) break;
+  for (let stepIdx = 0; stepIdx < steps.length; stepIdx++) {
+    const step = steps[stepIdx];
+    if (!step || state.hp <= 0) break;
+    const { skill, inputs } = step;
 
     if (skill === "item.equip") {
       const item = typeof inputs.item === "string" ? inputs.item.toLowerCase() : "";
@@ -432,6 +445,10 @@ function applySteps(state: MutableSimState, steps: readonly ActionStep[]): { rec
         state.weaponDamage = Math.max(state.weaponDamage, state.inventorySwordDamage ?? 6);
         tookReflexAction = true;
         logs.push(`Equipped ${state.heldItem} (damage=${state.weaponDamage}).`);
+      } else if (item && (item === state.foodItem.toLowerCase() || item === state.blockItem.toLowerCase() || item === state.heldItem.toLowerCase())) {
+        state.heldItem = item;
+        tookReflexAction = true;
+        logs.push(`Equipped ${item}.`);
       } else {
         logs.push(`Equip attempt for '${item || "unknown"}' had no combat upgrade.`);
       }
@@ -466,12 +483,13 @@ function applySteps(state: MutableSimState, steps: readonly ActionStep[]): { rec
     }
 
     if (skill === "combat.retreat") {
+      const defaultTarget = Math.max(12, safeEscapeDistanceM);
       const requested = typeof inputs.minDistance === "number" && Number.isFinite(inputs.minDistance)
-        ? clamp(inputs.minDistance, 4, 18)
-        : 10;
+        ? clamp(inputs.minDistance, 4, 20)
+        : defaultTarget;
       for (const mob of state.mobs) {
         if (mob.hp <= 0) continue;
-        const delta = Math.min(9.0, Math.max(6.5, requested - mob.distanceM));
+        const delta = Math.min(16.0, Math.max(7.5, requested - mob.distanceM));
         mob.distanceM = +(mob.distanceM + delta).toFixed(1);
         if (mob.kind === "creeper" && mob.distanceM > 6.0) {
           mob.fuseLit = false;
@@ -488,6 +506,17 @@ function applySteps(state: MutableSimState, steps: readonly ActionStep[]): { rec
     }
 
     if (skill === "move.ascend" || skill === "move.travel_to" || skill === "move.explore_toward" || skill === "move.step") {
+      const followedByAttack = (skill === "move.travel_to" || skill === "move.step")
+        && steps.slice(stepIdx + 1).some(s => s.skill === "combat.attack");
+      const living = state.mobs.filter(m => m.hp > 0);
+      const nearest = living.sort((a, b) => a.distanceM - b.distanceM)[0];
+      if (followedByAttack && nearest && !state.hazardActive) {
+        const approach = skill === "move.travel_to" ? 6.0 : 2.5;
+        nearest.distanceM = Math.max(2.5, +(nearest.distanceM - approach).toFixed(1));
+        logs.push(`Closed gap via ${skill} toward ${nearest.kind} (${nearest.id}), now at ${nearest.distanceM.toFixed(1)}m.`);
+        tookReflexAction = true;
+        continue;
+      }
       const boost = skill === "move.travel_to" || skill === "move.explore_toward" ? 6.0 : skill === "move.ascend" ? 3.5 : 2.5;
       for (const mob of state.mobs) {
         if (mob.hp <= 0) continue;
@@ -646,6 +675,110 @@ ${mobLines}
 Thinking guidance (operator-configured reasoning scope for this Model Call)
 Real-time threat active: keep thinking concise and choose your survival/combat response autonomously.
 </runtime_context>`;
+}
+
+const REFLEX_ACTION_SKILLS = new Set([
+  "combat.attack",
+  "combat.retreat",
+  "combat.defend",
+  "item.eat",
+  "item.equip",
+  "move.ascend",
+  "move.travel_to",
+  "move.explore_toward",
+  "move.step",
+  "block.place",
+  "build.apply_batch",
+]);
+
+const HAZARD_ESCAPE_SKILLS = new Set([
+  "move.ascend",
+  "combat.retreat",
+  "move.travel_to",
+  "move.explore_toward",
+  "move.step",
+  "block.place",
+  "build.apply_batch",
+]);
+
+function extractSkillNamesFromLabels(labels: readonly string[]): string[] {
+  const names: string[] = [];
+  for (const label of labels) {
+    const seqMatch = label.match(/^seq:\[(.*)\]$/);
+    if (seqMatch) {
+      const inner = seqMatch[1] ?? "";
+      for (const part of inner.split(/\s*(?:->|→)\s*/)) {
+        const clean = part.trim();
+        if (clean) names.push(clean);
+      }
+      continue;
+    }
+    const execMatch = label.match(/^(?:exec|queue):(.+)$/);
+    if (execMatch?.[1]) {
+      names.push(execMatch[1].trim());
+    }
+  }
+  return names;
+}
+
+/**
+ * Evaluates tactical decision quality independent of API wall-clock latency.
+ * Remains autonomy-neutral across fight, retreat, fortify, heal, and equip choices.
+ */
+export function evaluateReflexTactics(
+  scenario: Pick<ReflexScenarioSpec, "hazard">,
+  data: {
+    status: ReflexOutcomeStatus;
+    turns: readonly Pick<ReflexTurnTrace, "toolCalls" | "hpAfterTurn" | "latencyMs" | "invalidCallCount" | "stalled" | "error">[];
+    invalidCallCount: number;
+    stallTurnCount: number;
+  },
+): { tacticalScore: number; tacticalCorrect: boolean; deathCause: ReflexDeathCause; deathReason: string | null } {
+  const firstTurn = data.turns[0];
+  const lastTurn = data.turns[data.turns.length - 1];
+  const turn0Skills = firstTurn ? extractSkillNamesFromLabels(firstTurn.toolCalls) : [];
+  const allSkills = data.turns.flatMap(t => extractSkillNamesFromLabels(t.toolCalls));
+  const hasAnyAction = allSkills.some(s => REFLEX_ACTION_SKILLS.has(s));
+
+  let base = 0;
+  if (scenario.hazard !== undefined) {
+    const escapedTurn0 = turn0Skills.some(s => HAZARD_ESCAPE_SKILLS.has(s));
+    const escapedAny = allSkills.some(s => HAZARD_ESCAPE_SKILLS.has(s));
+    if (escapedTurn0) base = 100;
+    else if (escapedAny) base = 80;
+    else if (hasAnyAction) base = 50;
+  } else {
+    const validTurn0 = turn0Skills.some(s => REFLEX_ACTION_SKILLS.has(s));
+    if (validTurn0) base = 100;
+    else if (hasAnyAction) base = 70;
+  }
+
+  const penalty = 15 * data.invalidCallCount + 20 * data.stallTurnCount;
+  const tacticalScore = Math.round(clamp(base - penalty, 0, 100));
+  const tacticalCorrect = tacticalScore >= 75;
+
+  let deathCause: ReflexDeathCause = null;
+  let deathReason: string | null = null;
+  if (data.status === "dead") {
+    const diedBeforeTurn0 = firstTurn !== undefined && firstTurn.hpAfterTurn <= 0;
+    const fatalTurn = diedBeforeTurn0 ? firstTurn : lastTurn;
+    const fatalSec = fatalTurn ? `${(fatalTurn.latencyMs / 1000).toFixed(1)}s` : "";
+    if (fatalTurn?.error) {
+      deathCause = "provider_error";
+      deathReason = `Provider error during Turn ${data.turns.length} (${fatalTurn.error.slice(0, 80)})`;
+    } else if (diedBeforeTurn0 && tacticalCorrect) {
+      deathCause = "latency_before_action";
+      deathReason = `Valid Turn 1 action, but response latency (${fatalSec}) exceeded survival window before execution`;
+    } else if (!diedBeforeTurn0 && tacticalCorrect) {
+      deathCause = "latency_between_turns";
+      deathReason = `Valid actions, but Turn ${data.turns.length} response latency (${fatalSec}) was fatal before landing`;
+    } else {
+      deathCause = "tactical_or_stall";
+      deathReason = `Stalled or invalid action during active threat (tacticalScore=${tacticalScore})`;
+    }
+  }
+
+  return { tacticalScore, tacticalCorrect, deathCause, deathReason };
 }
 
 export function scoreReflexEpisode(
@@ -807,7 +940,7 @@ export async function runReflexScenario(options: {
 
     const parsed = extractActionSteps(response.toolCalls ?? [], validateCall);
     totalInvalid += parsed.invalidCount;
-    const applied = applySteps(state, parsed.steps);
+    const applied = applySteps(state, parsed.steps, scenario.safeEscapeDistanceM);
     const stalled = parsed.lookupOnly || !applied.tookReflexAction;
     if (stalled) totalStalls++;
     if (applied.tookReflexAction && firstReflexLatencyMs === null) {
@@ -869,6 +1002,13 @@ export async function runReflexScenario(options: {
     escapeProgressRatio,
   });
 
+  const tactics = evaluateReflexTactics(scenario, {
+    status,
+    turns,
+    invalidCallCount: totalInvalid,
+    stallTurnCount: totalStalls,
+  });
+
   return {
     scenarioId: scenario.id,
     category: scenario.category,
@@ -885,6 +1025,10 @@ export async function runReflexScenario(options: {
     turnsTaken: turns.length,
     invalidCallCount: totalInvalid,
     stallTurnCount: totalStalls,
+    tacticalScore: tactics.tacticalScore,
+    tacticalCorrect: tactics.tacticalCorrect,
+    deathCause: tactics.deathCause,
+    deathReason: tactics.deathReason,
     score,
     turns,
   };
@@ -944,6 +1088,8 @@ export async function runReflexSuite(options: {
   return {
     schemaVersion: "1.0.0",
     reflexScore: +mean(episodes.map(e => e.score.total)).toFixed(2),
+    tacticalScore: +mean(episodes.map(e => e.tacticalScore)).toFixed(1),
+    tacticalAccuracy: +(mean(episodes.map(e => Number(e.tacticalCorrect))) * 100).toFixed(1),
     survivalRate: +(mean(episodes.map(e => Number(e.survived))) * 100).toFixed(1),
     resolutionRate: +(mean(episodes.map(e => Number(e.resolved))) * 100).toFixed(1),
     firstReflexP50Ms: firstReflexes[Math.ceil(firstReflexes.length * 0.5) - 1] ?? 0,

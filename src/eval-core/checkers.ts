@@ -176,6 +176,21 @@ function matchesAction(name: string, exact: ReadonlySet<string>): boolean {
   return exact.has(name) || exact.has(base);
 }
 
+function extractObservedIdsFromSnapshot(content: MindMessage["content"]): string[] {
+  if (typeof content !== "string" || !content) return [];
+  const ids: string[] = [];
+  for (const line of content.split("\n")) {
+    const isObservationLine = /^\s*-\s*nearby:/i.test(line)
+      || /^Signal \[(?:observation|event),\s*minecraft-mineflayer\]:\s*(?:\[live [^\]]+\]\s*)?(?:entity\.|player\.hurt|player\.health_changed|Seen entities)/i.test(line);
+    if (!isObservationLine) continue;
+    for (const match of line.matchAll(/\bid=(\d+)\b|\bentity#(\d+)\b/g)) {
+      const id = match[1] ?? match[2];
+      if (id) ids.push(id);
+    }
+  }
+  return ids;
+}
+
 function nonEmptyStrings(value: unknown): string[] {
   return strings(value).filter(item => item.trim().length > 0);
 }
@@ -290,11 +305,19 @@ export function createDefaultCheckerRegistry(options?: {
     return pass;
   });
 
-  registry.register("prefer-sequence", (_, { toolCalls = [] }) => {
+  registry.register("prefer-sequence", (_, { toolCalls = [] }, params) => {
     const parsed = toolCalls.filter(call => call.argumentsError === undefined);
     if (parsed.some(call => call.name === "skill__sequence" && Array.isArray(call.arguments.steps)
       && call.arguments.steps.length >= 2 && !sequenceError(call.arguments.steps))) return pass;
-    if (parsed.some(call => call.name === "skill__execute" && actionName(call.arguments))) {
+    const standaloneKeywords = nonEmptyStrings(params.allowStandaloneKeywords).map(keyword => keyword.toLowerCase());
+    const standalone = parsed.filter(call => call.name === "skill__execute" && actionName(call.arguments));
+    if (standalone.length > 0) {
+      if (standaloneKeywords.length > 0 && standalone.some(call => {
+        const name = actionName(call.arguments)?.toLowerCase() ?? "";
+        return standaloneKeywords.some(keyword => name.includes(keyword));
+      })) {
+        return pass;
+      }
       return { score: 0.5, reason: "Used a standalone action" };
     }
     return fail("No valid sequence or standalone action");
@@ -324,6 +347,9 @@ export function createDefaultCheckerRegistry(options?: {
         const receipt = parseReceipt(message.content);
         return receiptFailed(receipt) ? [] : entityIds(receipt, true);
       }),
+      ...request.messages.filter(message => message.role === "user").flatMap(message =>
+        extractObservedIdsFromSnapshot(message.content),
+      ),
     ]);
     for (const call of toolCalls) {
       const validSequence = call.name === "skill__sequence" && !sequenceError(call.arguments.steps);
