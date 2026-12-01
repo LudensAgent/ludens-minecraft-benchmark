@@ -59,10 +59,20 @@ function responsesInput(messages: readonly MindMessage[], cacheEnabled: boolean)
 }
 
 function chatMessages(messages: readonly MindMessage[], includeTrailingReasoningContent: boolean) {
+  const normalized: MindMessage[] = [];
+  for (const message of messages) {
+    if (message.role === "system" && normalized.length > 0 && normalized.every(item => item.role === "system")) {
+      const prev = normalized[0]!;
+      const parts = [prev.content ?? "", message.content ?? ""].filter(part => part.length > 0);
+      normalized[0] = { ...prev, content: parts.join("\n\n") };
+      continue;
+    }
+    normalized.push(message);
+  }
   const lastUserIndex = includeTrailingReasoningContent
-    ? messages.findLastIndex(message => message.role === "user")
+    ? normalized.findLastIndex(message => message.role === "user")
     : -1;
-  return messages.map((message, index) => ({
+  return normalized.map((message, index) => ({
     role: message.role,
     content: message.content ?? (message.role === "assistant" && message.toolCalls?.length ? null : ""),
     tool_call_id: message.role === "tool" ? message.toolCallId : undefined,
@@ -565,6 +575,21 @@ export function createBenchmarkProviderClient(options: OpenAiProviderClientOptio
         }
         flexFallbackFrom = String(response.status);
         response = await send();
+      }
+      for (let attempt = 0; attempt < 4 && response.status === 429 && serviceTier !== "flex"; attempt++) {
+        void response.body?.cancel().catch(() => {});
+        const retryAfter = Number(response.headers.get("retry-after"));
+        const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
+          ? Math.min(retryAfter * 1000, 30_000)
+          : Math.min(4000 * (attempt + 1), 20_000);
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, delayMs);
+          requestSignal.addEventListener("abort", () => {
+            clearTimeout(timer);
+            reject(requestSignal.reason);
+          }, { once: true });
+        });
+        response = await send(serviceTier);
       }
       if (!response.ok) throw new Error(`${options.id} HTTP ${response.status}: ${await response.text()}`);
       const json: unknown = await response.json();
