@@ -1,6 +1,6 @@
 {
   "schemaVersion": "1.0.0",
-  "updatedAt": "2026-12-02",
+  "updatedAt": "2026-12-04",
   "currency": "USD",
   "unit": "per_1m_tokens",
   "models": {
@@ -102,6 +102,9 @@
     },
     "moonshotai/Kimi-K3.1-Pro": {
       "standard": { "input": 2.0, "cacheRead": 0.2, "cacheWrite": 2.0, "output": 10.0 }
+    },
+    "minimax/minimax-m4": {
+      "standard": { "input": 0.8, "cacheRead": 0.05, "cacheWrite": 0.8, "output": 3.1 }
     },
     "minimax/minimax-m3.1-flash": {
       "standard": { "input": 0.075, "cacheRead": 0.0075, "cacheWrite": 0.075, "output": 0.3 }
